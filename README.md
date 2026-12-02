@@ -17,9 +17,9 @@ Codex keeps the harness: model access, tools, project instructions, skills, perm
 ## Features
 
 - **Native sessions.** Create a thread from WeChat or resume an existing one. Open that same thread in the Codex CLI.
-- **Quick switching.** `/list` shows ten recent titles. `/switch 3` selects the third entry from that saved list, even after a restart or changes to the recent-session order.
+- **Quick switching.** `/list` shows up to nine recent titles. `/3` selects the third entry from that saved list, even after a restart or changes to the recent-session order.
 - **Native reasoning effort.** `/effort` lists the selected thread's model-supported levels. `/effort high` updates the native thread setting for subsequent turns.
-- **Every assistant message in the selected thread.** Commentary, partial answers and final answers arrive as individual messages. A separate `[done in 30.1s]` marks the end of a turn. Switching threads stops delivery from the previous thread while its native task continues.
+- **Compact delivery.** The first five commentary or partial-answer messages arrive immediately. Later progress is summarized by an English omission notice; `/status` or a final answer flushes the latest five omitted messages in one combined message. A final answer and its `[done in 30.1s]` notice are combined with `---` when possible. Switching threads stops delivery from the previous thread while its native task continues.
 - **Native interactions.** Handle command/file approvals, permission requests, questions and MCP forms using short reply codes. Other Codex clients can resolve the same requests.
 - **Durable delivery.** SQLite transactions preserve inbox deduplication, receive cursors, pending replies and fixed task recipients. Only the selected thread delivers to WeChat. Failed sends retry with stable IDs; uncertain task submissions are kept for inspection.
 - **One compiled program.** Rust, bundled SQLite and Rustls. Running the bridge requires no Node.js, npm or separate database server.
@@ -30,7 +30,7 @@ The supported deployment is a **Linux user systemd service**, running as the sam
 
 You need a working native Codex installation with its shared App Server running, and a WeChat account with ClawBot access. The protocol baseline tested here is Codex **0.162.1**.
 
-For Linux x86_64 or aarch64 with glibc 2.39+, use the [v0.1.0 prebuilt release](https://github.com/kites262/codex-wechat/releases/tag/v0.1.0). Follow the [download and checksum verification steps](docs/deployment.md#2-download-and-install), then continue from the extracted package directory. The archive includes the binary, service files and documentation.
+For Linux x86_64 or aarch64 with glibc 2.39+, use the [v0.2.0 prebuilt release](https://github.com/kites262/codex-wechat/releases/tag/v0.2.0). Follow the [download and checksum verification steps](docs/deployment.md#2-download-and-install), then continue from the extracted package directory. The archive includes the binary, service files and documentation.
 
 For older GNU/Linux systems or another architecture, build and install a source checkout on the target machine:
 
@@ -65,15 +65,14 @@ To keep the service available after logout, enable user lingering as described i
 
 ## Chat commands
 
-Start with `/new`, or use `/list` and `/switch 3` to select an existing thread, then send ordinary text. `/switch` requires a number or native thread ID.
+Start with `/new`, or use `/list` and `/3` to select an existing thread, then send ordinary text. `/1` through `/9` select entries from the last displayed list.
 
 | Command | Action |
 | --- | --- |
 | `/new` | Create and select a native thread in the configured project |
-| `/list` | Show up to ten recent titles, numbered 1–10 |
-| `/switch 3` | Select entry 3 from the last displayed list |
-| `/switch <threadId>` | Resume a thread by its native ID |
-| `/status` | Show the selected thread, active turns and interaction codes |
+| `/list` | Show up to nine recent titles, numbered 1–9 |
+| `/1` … `/9` | Select the corresponding entry from the last displayed list |
+| `/status` | Show the selected thread, active turns, interaction codes and flush the latest five omitted progress messages |
 | `/effort [level]` | List supported reasoning-effort levels, or set one for subsequent turns |
 | `/stop [threadId]` | Interrupt the selected or specified active turn |
 | `/approve <code>` | Accept a native approval or completed URL interaction |
@@ -90,13 +89,17 @@ Recent threads:
 
 2. Review the release notes *
 
-/switch <number>
+Send /1 through /9 to select a thread.
 
-You: /switch 1
+You: /1
 Switched to: Fix the login redirect
 
 You: Check the failing test and explain the cause.
 …native Codex messages…
+final answer
+
+---
+
 [done in 30.1s]
 ```
 
@@ -110,7 +113,7 @@ For a single question, reply with ordinary text, for example `/answer a1 Use the
 
 For an MCP form, send the requested fields as a JSON object, for example `/answer a2 {"name":"Alice"}`. The bridge wraps those fields in the native form response; you do not add an outer `content` field.
 
-Bridge prompts are in English. Native assistant text keeps its original language and whitespace. Titles and question content keep their original language; list titles are displayed on one line. Thread and turn IDs are omitted from ordinary message prefixes.
+Bridge prompts are in English. Native assistant text keeps its original language and whitespace. The first five non-final messages are sent immediately; later progress is shown from the latest five omitted items at most once. Final answers are sent directly, with the completion notice appended using `---` if delivery has yet to start. Titles and question content keep their original language; list titles are displayed on one line. Thread and turn IDs are omitted from ordinary message prefixes.
 
 ## Same session on your computer
 
@@ -120,15 +123,15 @@ Threads created through the bridge are native Codex threads. After the first use
 codex --remote unix:// resume <threadId>
 ```
 
-When a CLI or desktop client starts another turn on the thread currently selected in WeChat, its assistant messages also reach the phone. A successful `/switch` or `/new` selects the only thread whose messages, turn notices and interaction prompts are delivered. Queued output from other threads is discarded; their native tasks continue. Switching back resumes future delivery without replaying messages muted while away. Open Codex to read that history. A failed switch leaves the selection unchanged. The native client decides when its own history view refreshes or selects a new thread.
+When a CLI or desktop client starts another turn on the thread currently selected in WeChat, its assistant messages also reach the phone. A successful `/1` through `/9` selection or `/new` selects the only thread whose messages, turn notices and interaction prompts are delivered. Queued output from other threads is discarded; their native tasks continue. Switching back resumes future delivery without replaying messages muted while away. Open Codex to read that history. A failed switch leaves the selection unchanged. The native client decides when its own history view refreshes or selects a new thread.
 
 ## State and recovery
 
 `--state-dir` contains the WeChat account, an instance lock and a bot-specific SQLite database. It stores channel state; Codex owns the conversation history. Existing version 1 bridge databases and account files are compatible.
 
-A numbered selection refers to the most recent successful `/list`. A new `/list` replaces it; an empty list clears the choices.
+`/1` through `/9` refer to the most recent successful `/list`. A new `/list` replaces it; an empty list clears the choices.
 
-A lost connection can leave a submitted request's outcome unknown. The bridge keeps the record and does not automatically submit the task again. Use `/status` or the native Codex client to inspect it. Reconnecting or selecting the thread again with `/switch` reconciles native task state; output is delivered only for the selected thread and previously muted messages remain muted. Send retries use stable client IDs, but a lost network acknowledgement can still result in duplicate display.
+A lost connection can leave a submitted request's outcome unknown. The bridge keeps the record and does not automatically submit the task again. Use `/status` or the native Codex client to inspect it. Reconnecting or selecting the thread again with `/1` through `/9` reconciles native task state; output is delivered only for the selected thread and previously muted messages remain muted. Send retries use stable client IDs, but a lost network acknowledgement can still result in duplicate display.
 
 ## Current scope
 

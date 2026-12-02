@@ -156,6 +156,23 @@ impl Fixture {
             })
             .unwrap();
     }
+    fn choices(&self, choices: &[(&str, &str)]) {
+        self.store
+            .update(|s| {
+                s.switch_choices.insert(
+                    "alice".into(),
+                    choices
+                        .iter()
+                        .map(|(thread_id, title)| codex_wechat::models::ThreadChoice {
+                            thread_id: (*thread_id).into(),
+                            title: (*title).into(),
+                        })
+                        .collect(),
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
     fn output(&self) -> Vec<String> {
         self.store
             .read()
@@ -595,7 +612,8 @@ async fn new_uses_only_cwd_and_failed_or_foreign_switch_preserves_binding() {
             default_response(m, p)
         }
     });
-    f.input("/switch B").await;
+    f.choices(&[("B", "B")]);
+    f.input("/1").await;
     assert_eq!(f.store.read().unwrap().bindings["alice"], "fresh");
     f.codex.calls.lock().unwrap().clear();
     f.codex.set(|m, p| {
@@ -605,11 +623,12 @@ async fn new_uses_only_cwd_and_failed_or_foreign_switch_preserves_binding() {
             default_response(m, p)
         }
     });
-    f.input("/switch foreign").await;
+    f.choices(&[("foreign", "foreign")]);
+    f.input("/1").await;
     assert!(f.calls("thread/resume").is_empty());
 }
 #[tokio::test]
-async fn list_and_switch_have_separate_required_arguments_and_preserve_saved_choices() {
+async fn list_and_numeric_selection_have_separate_required_arguments_and_preserve_saved_choices() {
     let mut f = Fixture::new();
     f.bind("A");
     f.codex.set(|method, params| {
@@ -623,7 +642,7 @@ async fn list_and_switch_have_separate_required_arguments_and_preserve_saved_cho
     assert!(f.output().join("\n").contains("1. Recent title"));
     let choices = serde_json::to_value(f.store.read().unwrap().switch_choices).unwrap();
     f.codex.calls.lock().unwrap().clear();
-    for command in ["/switch", "/switch 1 2", "/list extra"] {
+    for command in ["/switch", "/1 2", "/list extra"] {
         f.input(command).await;
     }
     assert!(f.codex.calls.lock().unwrap().is_empty());
@@ -635,8 +654,9 @@ async fn list_and_switch_have_separate_required_arguments_and_preserve_saved_cho
     assert!(
         f.output()
             .join("\n")
-            .contains("Usage: /switch <1-10 | threadId>")
+            .contains("Unknown command. Use /help for commands.")
     );
+    assert!(f.output().join("\n").contains("Usage: /1"));
     assert!(f.output().join("\n").contains("Usage: /list"));
     f.input("/help").await;
     assert_eq!(
@@ -644,7 +664,7 @@ async fn list_and_switch_have_separate_required_arguments_and_preserve_saved_cho
         vec![
             "/new",
             "/list",
-            "/switch <1-10 | threadId>",
+            "/1 … /9",
             "/effort [level]",
             "/status",
             "/stop [threadId]",
@@ -653,8 +673,67 @@ async fn list_and_switch_have_separate_required_arguments_and_preserve_saved_cho
             "/answer <code> <content>",
         ],
     );
-    f.input("/switch 1").await;
+    f.input("/1").await;
     assert_eq!(f.store.read().unwrap().bindings["alice"], "B");
+}
+
+#[tokio::test]
+async fn numeric_commands_select_all_nine_saved_choices_and_reject_other_forms() {
+    let mut f = Fixture::new();
+    // Existing databases may retain a ten-entry list from the previous version.
+    f.choices(&[
+        ("T1", "One"),
+        ("T2", "Two"),
+        ("T3", "Three"),
+        ("T4", "Four"),
+        ("T5", "Five"),
+        ("T6", "Six"),
+        ("T7", "Seven"),
+        ("T8", "Eight"),
+        ("T9", "Nine"),
+        ("T10", "Ten"),
+    ]);
+    for n in 1..=9 {
+        f.input(&format!("/{n}")).await;
+        assert_eq!(f.store.read().unwrap().bindings["alice"], format!("T{n}"));
+        assert_eq!(
+            f.calls("thread/resume").last().unwrap(),
+            &json!({"threadId":format!("T{n}")})
+        );
+    }
+    assert!(f.calls("thread/list").is_empty());
+    f.codex.calls.lock().unwrap().clear();
+    f.clear();
+    for command in [
+        "/0",
+        "/10",
+        "/01",
+        "/+1",
+        "/１",
+        "/9foo",
+        "/1 extra",
+        "/switch 1",
+        "/switch T1",
+    ] {
+        f.input(command).await;
+    }
+    assert_eq!(f.store.read().unwrap().bindings["alice"], "T9");
+    assert!(f.codex.calls.lock().unwrap().is_empty());
+    assert_eq!(f.output().len(), 9);
+    assert!(
+        f.output()
+            .iter()
+            .all(|message| message.starts_with("Request failed:"))
+    );
+    f.choices(&[]);
+    f.clear();
+    f.input("/9").await;
+    assert_eq!(f.store.read().unwrap().bindings["alice"], "T9");
+    assert!(f.codex.calls.lock().unwrap().is_empty());
+    assert_eq!(
+        f.output(),
+        vec!["Request failed: Invalid selection. Use /list, then /1 through /9."]
+    );
 }
 
 #[tokio::test]
@@ -683,6 +762,7 @@ async fn removed_commands_are_unknown_and_do_not_call_native_codex_or_change_sel
 async fn switch_automatically_reconciles_unknown_turn_without_replaying_muted_history() {
     let mut f = Fixture::new();
     f.bind("B");
+    f.choices(&[("A", "A")]);
     f.store
         .update(|s| {
             s.runs.insert("saved".into(), unknown_run());
@@ -694,7 +774,7 @@ async fn switch_automatically_reconciles_unknown_turn_without_replaying_muted_hi
         "thread/items/list" => Ok(json!({"data":[{"turnId":"old","item":{"type":"agentMessage","id":"missed","text":"muted history"}}]})),
         _ => default_response(method, params),
     });
-    f.input("/switch A").await;
+    f.input("/1").await;
     assert_eq!(f.store.read().unwrap().bindings["alice"], "A");
     assert_eq!(f.runs()[0].status, "completed");
     assert!(f.runs()[0].items["missed"].queued);
@@ -713,6 +793,7 @@ async fn switch_automatically_reconciles_unknown_turn_without_replaying_muted_hi
 async fn failed_switch_history_reconciliation_preserves_existing_selection_and_output() {
     let mut f = Fixture::new();
     f.bind("B");
+    f.choices(&[("A", "A")]);
     f.store
         .update(|s| {
             s.runs.insert("saved".into(), unknown_run());
@@ -723,7 +804,7 @@ async fn failed_switch_history_reconciliation_preserves_existing_selection_and_o
         "thread/turns/list" => Err(rpc_error(-32603)),
         _ => default_response(method, params),
     });
-    f.input("/switch A").await;
+    f.input("/1").await;
     assert_eq!(f.store.read().unwrap().bindings["alice"], "B");
     assert_eq!(f.runs()[0].status, "unknown");
     assert_eq!(f.output(), vec!["Request failed: native rejected"]);
@@ -758,6 +839,9 @@ async fn numbered_switch_uses_persisted_snapshot_scoped_pagination_and_blank_lin
     let output = f.output().join("\n");
     assert!(output.contains("1. Title 1\n\n2. Title 2"));
     assert!(output.contains("3. Title 3 *"));
+    assert!(output.contains("9. Title 9"));
+    assert!(!output.contains("10. "));
+    assert_eq!(f.store.read().unwrap().switch_choices["alice"].len(), 9);
     assert!(!output.contains("T1"));
     assert!(!output.contains("foreign"));
     assert_eq!(
@@ -765,17 +849,17 @@ async fn numbered_switch_uses_persisted_snapshot_scoped_pagination_and_blank_lin
             .iter()
             .map(|p| p["limit"].as_u64().unwrap())
             .collect::<Vec<_>>(),
-        vec![10, 2]
+        vec![9, 1]
     );
     drop(f);
     let mut f = Fixture::with_store(Arc::new(Store::open(&path).unwrap()));
     f.counter = 10;
     f.input("/status").await;
-    f.input("/switch 2").await;
+    f.input("/2").await;
     assert_eq!(f.store.read().unwrap().bindings["alice"], "T2");
     assert!(f.output().contains(&"Switched to: Title 2".into()));
-    for n in ["0", "11", "9999999999999999999999999999"] {
-        f.input(&format!("/switch {n}")).await;
+    for n in ["/0", "/10", "/99"] {
+        f.input(n).await;
     }
     assert_eq!(f.calls("thread/resume").len(), 1);
     f.codex.set(|m, p| {
@@ -787,7 +871,7 @@ async fn numbered_switch_uses_persisted_snapshot_scoped_pagination_and_blank_lin
     });
     f.input("/list").await;
     assert!(f.store.read().unwrap().switch_choices["alice"].is_empty());
-    f.input("/switch 1").await;
+    f.input("/1").await;
     assert_eq!(f.calls("thread/resume").len(), 1);
 }
 #[tokio::test]
@@ -803,10 +887,11 @@ async fn listing_detects_repeated_cursor_without_overwriting_previous_choices() 
 async fn switched_away_run_finishes_silently_and_busy_inputs_are_never_submitted() {
     let mut f = Fixture::new();
     f.bind("A");
+    f.choices(&[("B", "B")]);
     f.input("hello").await;
     f.input("second").await;
     assert_eq!(f.calls("turn/start").len(), 1);
-    f.input("/switch B").await;
+    f.input("/1").await;
     f.clear();
     f.item("x", " native body ", Some("final_answer")).await;
     f.done(json!({"id":"turn-1","status":"completed","durationMs":30100}))
@@ -822,6 +907,7 @@ async fn switched_away_run_finishes_silently_and_busy_inputs_are_never_submitted
 async fn switching_prunes_old_pending_body_and_prompt_but_keeps_command_replies() {
     let mut f = Fixture::new();
     f.bind("A");
+    f.choices(&[("B", "B")]);
     f.input("hello").await;
     f.item("old", "old pending body", Some("commentary")).await;
     let code = f
@@ -833,7 +919,7 @@ async fn switching_prunes_old_pending_body_and_prompt_but_keeps_command_replies(
         .await;
     f.input("/help").await;
     assert_eq!(f.output().len(), 3);
-    f.input("/switch B").await;
+    f.input("/1").await;
     assert_eq!(f.output().len(), 2);
     assert!(f.output()[0].starts_with("/new\n\n/list"));
     assert_eq!(f.output()[1], "Switched to: B");
@@ -846,6 +932,7 @@ async fn switching_prunes_old_pending_body_and_prompt_but_keeps_command_replies(
 async fn failed_switch_preserves_pending_output_and_interactions() {
     let mut f = Fixture::new();
     f.bind("A");
+    f.choices(&[("B", "B")]);
     f.input("hello").await;
     f.item("body", "keep this body", None).await;
     let code = f
@@ -862,7 +949,7 @@ async fn failed_switch_preserves_pending_output_and_interactions() {
         "thread/turns/list" => Err(rpc_error(-32603)),
         _ => default_response(m, p),
     });
-    f.input("/switch B").await;
+    f.input("/1").await;
     assert_eq!(f.store.read().unwrap().bindings["alice"], "A");
     assert!(f.output().contains(&"keep this body".into()));
     assert!(f.store.read().unwrap().interactions.contains_key(&code));
@@ -877,16 +964,52 @@ async fn failed_switch_preserves_pending_output_and_interactions() {
 async fn switch_back_delivers_future_messages_without_replaying_muted_items() {
     let mut f = Fixture::new();
     f.bind("A");
+    f.choices(&[("B", "B"), ("A", "A")]);
     f.input("hello").await;
-    f.input("/switch B").await;
+    f.input("/1").await;
     f.item("muted", "while away", Some("commentary")).await;
     assert!(f.runs()[0].items["muted"].queued);
-    f.input("/switch A").await;
+    f.input("/2").await;
     f.clear();
     f.item("muted", "while away", Some("commentary")).await;
     f.item("future", "welcome back", Some("final_answer")).await;
     f.done(json!({"id":"turn-1","status":"completed","durationMs":1000,"items":[{"id":"muted","type":"agentMessage","text":"while away"}]})).await;
-    assert_eq!(f.output(), vec!["welcome back", "[done in 1.0s]"]);
+    assert_eq!(f.output(), vec!["welcome back\n\n---\n\n[done in 1.0s]"]);
+}
+
+#[tokio::test]
+async fn buffered_progress_stays_muted_after_switching_back() {
+    for request_status in [false, true] {
+        let mut f = Fixture::new();
+        f.bind("A");
+        f.choices(&[("B", "B"), ("A", "A")]);
+        f.input("hello").await;
+        f.input("/1").await;
+        f.clear();
+        for index in 0..7 {
+            f.item(
+                &format!("hidden-{index}"),
+                &format!("hidden progress {index}"),
+                Some("commentary"),
+            )
+            .await;
+        }
+        assert!(f.output().is_empty());
+        assert_eq!(f.runs()[0].items.len(), 7);
+        assert!(f.runs()[0].items.values().all(|item| item.queued));
+        f.input("/2").await;
+        f.clear();
+        if request_status {
+            f.input("/status").await;
+            let output = f.output();
+            assert_eq!(output.len(), 1);
+            assert!(output[0].starts_with("Current thread: A\n"));
+            assert!(!output[0].contains("hidden progress"));
+        } else {
+            f.item("final", "welcome back", Some("final_answer")).await;
+            assert_eq!(f.output(), vec!["welcome back"]);
+        }
+    }
 }
 
 #[tokio::test]
@@ -907,8 +1030,9 @@ async fn new_thread_drops_old_pending_output_without_interrupting_old_task() {
 async fn disconnection_and_subscription_failure_of_unselected_tasks_are_silent() {
     let mut f = Fixture::new();
     f.bind("A");
+    f.choices(&[("B", "B")]);
     f.input("hello").await;
-    f.input("/switch B").await;
+    f.input("/1").await;
     f.clear();
     f.bridge.recover().unwrap();
     assert!(f.output().is_empty());
@@ -931,6 +1055,7 @@ async fn disconnection_and_subscription_failure_of_unselected_tasks_are_silent()
 async fn delayed_submission_failure_after_switch_is_scoped_to_its_original_thread() {
     let f = Fixture::new();
     f.bind("A");
+    f.choices(&[("B", "B")]);
     let gate = Arc::new(StartGate::default());
     *f.codex.gate.lock().unwrap() = Some(gate.clone());
     f.codex.set(|method, params| {
@@ -954,7 +1079,7 @@ async fn delayed_submission_failure_after_switch_is_scoped_to_its_original_threa
                 Inbound {
                     id: "2".into(),
                     peer: "alice".into(),
-                    text: "/switch B".into(),
+                    text: "/1".into(),
                     context_token: "token".into(),
                     notice: None,
                 },
@@ -981,7 +1106,7 @@ async fn delayed_submission_failure_after_switch_is_scoped_to_its_original_threa
     assert_eq!(f.runs()[0].status, "unknown");
 }
 #[tokio::test]
-async fn all_phases_are_immediate_authoritative_and_final_does_not_end_turn() {
+async fn initial_progress_is_immediate_and_final_coalesces_completion_notice() {
     let mut f = Fixture::new();
     f.bind("A");
     f.input("hello").await;
@@ -1002,8 +1127,101 @@ async fn all_phases_are_immediate_authoritative_and_final_does_not_end_turn() {
     assert_eq!(f.runs()[0].status, "running");
     f.done(json!({"id":"turn-1","status":"completed","durationMs":0}))
         .await;
-    assert_eq!(f.output().last().unwrap(), "[done in 0.0s]");
+    assert_eq!(
+        f.output().last().unwrap(),
+        "legacy\n\n---\n\n[done in 0.0s]"
+    );
 }
+#[tokio::test]
+async fn status_flushes_omitted_progress_tail_once() {
+    let mut f = Fixture::new();
+    f.bind("A");
+    f.input("hello").await;
+    for index in 0..12 {
+        f.item(
+            &format!("progress-{index}"),
+            &format!("progress body {index}"),
+            Some("commentary"),
+        )
+        .await;
+    }
+    f.input("/status").await;
+    assert_eq!(f.output().len(), 7);
+    assert_eq!(f.output()[0], "progress body 0");
+    assert_eq!(f.output()[4], "progress body 4");
+    assert!(f.output()[5].contains("Further progress updates are omitted."));
+    let first = &f.output()[6];
+    assert!(first.starts_with("[omitted 7 messages]\n\nprogress body 7\n\n"));
+    assert!(first.contains("progress body 11"));
+    assert!(!first.contains("progress body 6\n\n"));
+    assert!(first.contains("Current thread: A"));
+    f.clear();
+    f.input("/status").await;
+    assert_eq!(f.output().len(), 1);
+    assert!(!f.output()[0].contains("Recent progress:"));
+    assert!(f.output()[0].contains("Current thread: A"));
+}
+#[tokio::test]
+async fn final_flushes_omitted_tail_and_coalesces_completion_notice() {
+    let mut f = Fixture::new();
+    f.bind("A");
+    f.input("hello").await;
+    for index in 0..7 {
+        f.item(
+            &format!("progress-{index}"),
+            &format!("progress body {index}"),
+            Some("commentary"),
+        )
+        .await;
+    }
+    f.item("final", "final body", Some("final_answer")).await;
+    f.done(json!({"id":"turn-1","status":"completed","durationMs":1000}))
+        .await;
+    assert_eq!(
+        f.output(),
+        vec![
+            "progress body 0",
+            "progress body 1",
+            "progress body 2",
+            "progress body 3",
+            "progress body 4",
+            "Further progress updates are omitted. Use /status to view the latest updates.",
+            "[omitted 2 messages]\n\nprogress body 5\n\nprogress body 6",
+            "final body\n\n---\n\n[done in 1.0s]"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn completion_keeps_a_started_final_send_immutable() {
+    let mut f = Fixture::new();
+    f.bind("A");
+    f.input("hello").await;
+    f.item("final", "final body", Some("final_answer")).await;
+    f.store
+        .update(|state| {
+            state.outbox[0].send_started = true;
+            Ok(())
+        })
+        .unwrap();
+    f.done(json!({"id":"turn-1","status":"completed","durationMs":1000}))
+        .await;
+    assert_eq!(f.output(), vec!["final body", "[done in 1.0s]"]);
+}
+
+#[tokio::test]
+async fn completion_does_not_append_to_another_entry_with_the_same_body() {
+    let mut f = Fixture::new();
+    f.bind("A");
+    f.input("hello").await;
+    f.item("final", "same body", Some("final_answer")).await;
+    f.clear();
+    f.item("progress", "same body", Some("commentary")).await;
+    f.done(json!({"id":"turn-1","status":"completed","durationMs":1000}))
+        .await;
+    assert_eq!(f.output(), vec!["same body", "[done in 1.0s]"]);
+}
+
 #[tokio::test]
 async fn terminal_full_items_fill_gaps_but_summary_cannot_replace_buffered_text() {
     for view in ["full", "summary", "notLoaded"] {
@@ -1016,19 +1234,17 @@ async fn terminal_full_items_fill_gaps_but_summary_cannot_replace_buffered_text(
         )
         .await;
         f.done(json!({"id":"turn-1","status":"interrupted","durationMs":65200,"itemsView":view,"items":[{"type":"agentMessage","id":"x","text":"full body"}]})).await;
+        let body = if view == "full" {
+            "full body"
+        } else {
+            "buffered"
+        };
         assert_eq!(
             f.output(),
-            vec![
-                if view == "full" {
-                    "full body"
-                } else {
-                    "buffered"
-                },
-                "[stopped in 1m5.2s]"
-            ]
+            vec![format!("{body}\n\n---\n\n[stopped in 1m5.2s]")]
         );
         f.done(json!({"id":"turn-1","status":"completed"})).await;
-        assert_eq!(f.output().len(), 2);
+        assert_eq!(f.output().len(), 1);
     }
 }
 #[tokio::test]
@@ -1055,13 +1271,14 @@ async fn duration_native_priority_unix_timestamps_failure_and_rounding() {
         let mut turn = turn;
         turn["id"] = json!("turn-1");
         f.done(turn).await;
-        assert_eq!(f.output(), vec!["body", expected]);
+        assert_eq!(f.output(), vec![format!("body\n\n---\n\n{expected}")]);
     }
 }
 #[tokio::test]
 async fn external_cli_turns_only_on_validated_subscribed_threads_are_adopted() {
     let mut f = Fixture::new();
     f.bind("A");
+    f.choices(&[("B", "B")]);
     f.bridge.connected().await.unwrap();
     f.event(
         "turn/started",
@@ -1074,7 +1291,7 @@ async fn external_cli_turns_only_on_validated_subscribed_threads_are_adopted() {
         json!({"threadId":"A","turn":{"id":"turn-1","startedAt":10}}),
     )
     .await;
-    f.input("/switch B").await;
+    f.input("/1").await;
     f.clear();
     f.item("a", "from CLI", None).await;
     f.done(json!({"id":"turn-1","status":"completed","durationMs":10}))
@@ -1088,8 +1305,9 @@ async fn external_cli_turns_only_on_validated_subscribed_threads_are_adopted() {
 async fn hidden_cli_turn_on_visited_thread_keeps_muted_items_consumed_after_switch_back() {
     let mut f = Fixture::new();
     f.bind("A");
+    f.choices(&[("B", "B"), ("A", "A")]);
     f.bridge.connected().await.unwrap();
-    f.input("/switch B").await;
+    f.input("/1").await;
     f.clear();
     f.event(
         "turn/started",
@@ -1101,7 +1319,7 @@ async fn hidden_cli_turn_on_visited_thread_keeps_muted_items_consumed_after_swit
         .await;
     assert!(f.output().is_empty());
     assert!(f.runs()[0].items["hidden"].queued);
-    f.input("/switch A").await;
+    f.input("/2").await;
     f.clear();
     f.item("future", "after selection", Some("final_answer"))
         .await;
@@ -1112,7 +1330,7 @@ async fn hidden_cli_turn_on_visited_thread_keeps_muted_items_consumed_after_swit
         ]}),
     )
     .await;
-    assert_eq!(f.output(), vec!["after selection", "[done in 1.0s]"]);
+    assert_eq!(f.output(), vec!["after selection\n\n---\n\n[done in 1.0s]"]);
     assert_eq!(f.runs()[0].status, "completed");
     assert!(f.calls("turn/start").is_empty());
     assert!(f.calls("turn/interrupt").is_empty());
@@ -1143,6 +1361,7 @@ async fn runtime_active_is_adopted_but_loaded_idle_beats_stale_history() {
 async fn switch_expires_old_codes_without_answering_native_requests() {
     let mut f = Fixture::new();
     f.bind("A");
+    f.choices(&[("B", "B")]);
     f.input("hello").await;
     let code1 = f
         .request(
@@ -1158,7 +1377,7 @@ async fn switch_expires_old_codes_without_answering_native_requests() {
             json!({"threadId":"A","turnId":"turn-1","reason":"edit"}),
         )
         .await;
-    f.input("/switch B").await;
+    f.input("/1").await;
     f.input(&format!("/approve {code2}")).await;
     f.input(&format!("/reject {code1}")).await;
     assert!(f.codex.responses.lock().unwrap().is_empty());
@@ -1200,6 +1419,44 @@ async fn switch_expires_old_codes_without_answering_native_requests() {
         .is_empty()
     );
     assert!(f.codex.errors.lock().unwrap().is_empty());
+}
+#[tokio::test]
+async fn native_tool_calls_are_silent_and_left_for_the_native_client() {
+    for active in [false, true] {
+        let mut f = Fixture::new();
+        f.bind("A");
+        if active {
+            f.input("hello").await;
+        }
+        f.clear();
+        for id in 1..=6 {
+            let code = f
+                .request(
+                    id,
+                    "item/tool/call",
+                    json!({"threadId":"A","turnId":"turn-1","callId":format!("call-{id}"),"tool":"shell","arguments":{"command":"pwd"}}),
+                )
+                .await;
+            assert!(code.is_empty());
+        }
+        assert!(f.output().is_empty());
+        assert!(f.store.read().unwrap().interactions.is_empty());
+        assert!(f.codex.responses.lock().unwrap().is_empty());
+        assert!(f.codex.errors.lock().unwrap().is_empty());
+        if active {
+            assert_eq!(f.runs()[0].progress_count, 0);
+        }
+
+        let code = f
+            .request(
+                7,
+                "item/commandExecution/requestApproval",
+                json!({"threadId":"A","turnId":"turn-1","command":"pwd"}),
+            )
+            .await;
+        assert!(!code.is_empty());
+        assert_eq!(f.output().len(), 1);
+    }
 }
 #[tokio::test]
 async fn native_decisions_are_respected_and_persistent_only_offers_remain_native() {
@@ -1356,8 +1613,9 @@ async fn disconnection_makes_mutations_unknown_never_replays_and_expires_interac
 async fn explicit_stop_targets_original_run_and_unauthorized_or_media_input_does_not_execute() {
     let mut f = Fixture::new();
     f.bind("A");
+    f.choices(&[("B", "B")]);
     f.input("hello").await;
-    f.input("/switch B").await;
+    f.input("/1").await;
     f.input("/stop A").await;
     assert_eq!(
         f.calls("turn/interrupt"),
@@ -1406,7 +1664,7 @@ async fn recovery_pages_older_targets_and_items_in_history_order_without_replayi
         _=>default_response(m,p)
     });
     f.bridge.connected().await.unwrap();
-    assert_eq!(&f.output()[..3], &["first", "last", "[done in ?]"]);
+    assert_eq!(f.output(), vec!["first", "last\n\n---\n\n[done in ?]"]);
     assert_eq!(f.calls("thread/turns/list").len(), 2);
     assert_eq!(f.calls("thread/items/list").len(), 2);
     assert!(
@@ -1458,7 +1716,7 @@ async fn item_pagination_fallback_requires_full_detail_and_never_accepts_summari
         f.bridge.connected().await.unwrap();
         if view == "full" {
             assert_eq!(f.runs()[0].status, "completed");
-            assert_eq!(&f.output()[..2], &["hydrated", "[done in 0.1s]"]);
+            assert_eq!(&f.output()[..1], &["hydrated\n\n---\n\n[done in 0.1s]"]);
         } else {
             assert_eq!(f.runs()[0].status, "unknown");
             assert!(!f.output().contains(&"hydrated".into()));
@@ -1480,7 +1738,7 @@ async fn message_delivery_markers_survive_database_reopen() {
     f.clear();
     f.codex.set(|m,p|match m{"thread/turns/list"=>Ok(json!({"data":[{"id":"turn-1","status":"completed","durationMs":1000}]})),"thread/items/list"=>Ok(json!({"data":[{"turnId":"turn-1","item":{"type":"agentMessage","id":"body","text":"already sent"}},{"turnId":"turn-1","item":{"type":"agentMessage","id":"new","text":"missed"}}]})),_=>default_response(m,p)});
     f.bridge.connected().await.unwrap();
-    assert_eq!(&f.output()[..2], &["missed", "[done in 1.0s]"]);
+    assert_eq!(&f.output()[..1], &["missed\n\n---\n\n[done in 1.0s]"]);
     assert!(!f.output().contains(&"already sent".into()));
 }
 
@@ -1518,7 +1776,10 @@ async fn completion_before_start_response_never_regresses_provisional_run() {
     });
     result.unwrap();
     assert_eq!(f.runs()[0].status, "completed");
-    assert_eq!(f.output(), vec!["early completion", "[done in 0.1s]"]);
+    assert_eq!(
+        f.output(),
+        vec!["early completion\n\n---\n\n[done in 0.1s]"]
+    );
     assert_eq!(
         f.calls("turn/start"),
         vec![json!({"threadId":"A","input":[{"type":"text","text":"hello"}]} )]
@@ -1564,7 +1825,7 @@ async fn rejected_concurrent_start_preserves_observed_native_run() {
     f.item("native", "native result", None).await;
     f.done(json!({"id":"turn-1","status":"completed","durationMs":10}))
         .await;
-    assert!(f.output().contains(&"native result".into()));
+    assert!(f.output().iter().any(|text| text.contains("native result")));
 }
 #[tokio::test]
 async fn unconfirmed_start_response_is_unknown_and_processing_inbox_is_never_replayed() {

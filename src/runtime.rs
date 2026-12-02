@@ -32,7 +32,7 @@ pub async fn deliver_next(
         discard(store, &message.id)?;
         return Ok(true);
     }
-    let Some(message) = state
+    let Some(mut message) = state
         .outbox
         .first()
         .filter(|m| m.next_attempt_at <= now)
@@ -47,6 +47,24 @@ pub async fn deliver_next(
     let sending_cancel = cancel.child_token();
     let result = match token {
         Some(token) => {
+            if !message.send_started {
+                // Freeze the exact payload before its first send. A completion
+                // arriving during delivery must be queued under a separate ID.
+                let Some(started) = store.update(|state| {
+                    Ok(state
+                        .outbox
+                        .first_mut()
+                        .filter(|pending| pending.id == message.id)
+                        .map(|pending| {
+                            pending.send_started = true;
+                            pending.clone()
+                        }))
+                })?
+                else {
+                    return Ok(true);
+                };
+                message = started;
+            }
             let sending = channel.send(&message, token, &sending_cancel);
             tokio::pin!(sending);
             loop {

@@ -251,6 +251,7 @@ async fn switching_cancels_pending_native_send_even_if_focus_immediately_returns
             channel.started.notified(),
         )
         .await?;
+        assert!(store.read()?.outbox[0].send_started);
         store.update(|s| {
             select_thread(s, "owner", "B");
             enqueue(s, "owner", "Switched to: B");
