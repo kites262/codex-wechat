@@ -139,6 +139,7 @@ pub fn enqueue(state: &mut State, peer: &str, text: impl Into<String>) {
         text: text.into(),
         thread_id: None,
         attempts: 0,
+        send_started: false,
         next_attempt_at: 0,
         error: None,
     });

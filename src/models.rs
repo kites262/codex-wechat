@@ -35,6 +35,7 @@ pub struct Outbound {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
     pub attempts: u32,
+    pub send_started: bool,
     pub next_attempt_at: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -48,6 +49,8 @@ pub struct AgentItem {
     pub phase: Option<String>,
     pub completed: bool,
     pub queued: bool,
+    pub status_eligible: bool,
+    pub status_reported: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -63,6 +66,10 @@ pub struct Run {
     pub started_at_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<f64>,
+    pub progress_count: u32,
+    pub omitted_count: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub final_outbound_id: Option<String>,
     pub items: IndexMap<String, AgentItem>,
 }
 

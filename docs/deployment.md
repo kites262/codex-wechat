@@ -24,13 +24,13 @@ The bridge connects to `${CODEX_HOME:-$HOME/.codex}/app-server-control/app-serve
 
 ## 2. Download and install
 
-The recommended packages are the [v0.1.0 Linux x86_64 binary](https://github.com/kites262/codex-wechat/releases/download/v0.1.0/codex-wechat-v0.1.0-x86_64-unknown-linux-gnu.tar.gz) and [v0.1.0 Linux aarch64 binary](https://github.com/kites262/codex-wechat/releases/download/v0.1.0/codex-wechat-v0.1.0-aarch64-unknown-linux-gnu.tar.gz), with [SHA256SUMS](https://github.com/kites262/codex-wechat/releases/download/v0.1.0/SHA256SUMS). These GNU/Linux packages support **glibc 2.39 or newer**. Each archive includes the executable, README files, license, service files and deployment guide in a single directory.
+The recommended packages are the [v0.2.0 Linux x86_64 binary](https://github.com/kites262/codex-wechat/releases/download/v0.2.0/codex-wechat-v0.2.0-x86_64-unknown-linux-gnu.tar.gz) and [v0.2.0 Linux aarch64 binary](https://github.com/kites262/codex-wechat/releases/download/v0.2.0/codex-wechat-v0.2.0-aarch64-unknown-linux-gnu.tar.gz), with [SHA256SUMS](https://github.com/kites262/codex-wechat/releases/download/v0.2.0/SHA256SUMS). These GNU/Linux packages support **glibc 2.39 or newer**. Each archive includes the executable, README files, license, service files and deployment guide in a single directory.
 
 Run these commands in Bash to select the local architecture, download and verify the package, then enter its directory:
 
 ```bash
 set -eu
-cw_version=v0.1.0
+cw_version=v0.2.0
 case "$(uname -m)" in
   x86_64) cw_target=x86_64-unknown-linux-gnu ;;
   aarch64|arm64) cw_target=aarch64-unknown-linux-gnu ;;
@@ -118,7 +118,7 @@ journalctl --user -u codex-wechat.service -f
 
 The unit restarts after a failure with a 15-second delay. It uses a private umask and gives the bridge up to 30 seconds to close on stop. The unit file uses the installed binary, so rebuilding a source checkout does not change a running service.
 
-In WeChat, send `/new`, then a text message. For an existing thread, send `/list` and choose an entry using `/switch 1` through `/switch 10`. `/switch` requires a number or native thread ID. Only the selected thread delivers messages and prompts. Switching clears pending output from other threads while their Codex tasks continue; switching back resumes future messages without replaying muted output. Read the full history in Codex.
+In WeChat, send `/new`, then a text message. For an existing thread, send `/list` and choose one of the displayed entries using `/1` through `/9`. Only the selected thread delivers messages and prompts. Switching clears pending output from other threads while their Codex tasks continue; switching back resumes future messages without replaying muted output. Read the full history in Codex.
 
 Inspect local channel state without stopping the service:
 
@@ -157,7 +157,7 @@ systemctl --user start codex-wechat.service
 
 For a source installation, build the new checkout with `cargo build --locked --release` and use `target/release/codex-wechat` as the source of the `install` command above.
 
-Keep the state directory in place. Stopping the bridge closes its own connection, leaving the shared Codex process and its tasks running. The bridge rejoins saved bindings and reconciles unfinished tasks with native state after reconnecting. Selecting a thread again with `/switch` also reconciles its native state. Delivery still follows the current selection; output muted by a thread switch is not replayed.
+Keep the state directory in place. Stopping the bridge closes its own connection, leaving the shared Codex process and its tasks running. The bridge rejoins saved bindings and reconciles unfinished tasks with native state after reconnecting. Selecting a thread again with `/1` through `/9` also reconciles its native state. Delivery still follows the current selection; output muted by a thread switch is not replayed.
 
 ## Re-link an expired account
 
@@ -178,10 +178,10 @@ A different bot identity gets its own SQLite database. Previous bot state remain
 | `--state-dir ... is required` | Supply the same explicit directory used by the unit |
 | Cannot connect to existing Codex App Server | Check `daemon version`, the same user/CODEX_HOME, socket path and journal |
 | `403`, provider or model error | Check a task in native Codex; the shared process supplies model requests |
-| Unknown turn or submission | Inspect `/status` or the native Codex client; reconnect or select the thread again with `/switch` to reconcile state. Uncertain inputs are not automatically replayed |
+| Unknown turn or submission | Inspect `/status` or the native Codex client; reconnect or select the thread again with `/1` through `/9` to reconcile state. Uncertain inputs are not automatically replayed |
 | `Another instance is using this state directory` | Stop the existing bridge service before login or starting another instance |
 | Pending replies | Inspect local `status` for the first error and retry time; incoming WeChat messages refresh reply credentials |
-| Numeric choice is invalid | Send `/list` to save a list, then select one of the displayed numbers with `/switch <number>` |
+| Numeric choice is invalid | Send `/list` to save a list, then select an entry using its corresponding command from `/1` through `/9` |
 | New blank thread absent from CLI history | Submit its first message, then refresh the native session picker |
 
 The service journal reports operation failures. Account credentials and channel databases stay in the state directory; they are not part of the source checkout or release archive.

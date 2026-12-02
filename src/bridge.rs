@@ -18,6 +18,9 @@ const QUESTIONS: &str = "item/tool/requestUserInput";
 const ELICITATION: &str = "mcpServer/elicitation/request";
 const PERMISSIONS: &str = "item/permissions/requestApproval";
 const SETTINGS_TIMEOUT: Duration = Duration::from_secs(10);
+const IMMEDIATE_PROGRESS_LIMIT: u32 = 5;
+const OMITTED_PROGRESS_NOTICE: &str =
+    "Further progress updates are omitted. Use /status to view the latest updates.";
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 struct UnknownOutcome(String);
@@ -153,42 +156,20 @@ impl Bridge {
                 }
                 let id = entry.thread_id.as_deref().ok_or_else(|| {
                     anyhow!(
-                        "Use /new to create a thread, or /list then /switch <number> to choose one."
+                        "Use /new to create a thread, or /list then /1 through /9 to choose one."
                     )
                 })?;
                 self.effort(&input.peer, id, args.first().copied()).await
             }
-            "/switch" => {
-                if args.len() != 1 {
-                    bail!("Usage: /switch <1-10 | threadId>");
+            "/1" | "/2" | "/3" | "/4" | "/5" | "/6" | "/7" | "/8" | "/9" => {
+                if !args.is_empty() {
+                    bail!("Usage: {command}");
                 }
-                let selection = args[0];
-                let (id, title) = if selection.bytes().all(|b| b.is_ascii_digit()) {
-                    let index = selection
-                        .parse::<usize>()
-                        .ok()
-                        .and_then(|i| i.checked_sub(1));
-                    let state = self.store.read()?;
-                    let choice = index
-                        .and_then(|i| state.switch_choices.get(&input.peer).and_then(|v| v.get(i)))
-                        .ok_or_else(|| anyhow!(
-                            "Invalid selection. Use /list to list threads, then /switch <number>."
-                        ))?;
-                    (choice.thread_id.clone(), Some(choice.title.clone()))
-                } else {
-                    (selection.into(), None)
-                };
-                let thread = self.resume(&id).await?;
-                self.synchronize_runtime(&input.peer, &thread).await?;
-                self.store.update(|state| {
-                    select_thread(state, &input.peer, &id);
-                    let title = title.as_deref().unwrap_or(&id);
-                    enqueue(state, &input.peer, format!("Switched to: {title}"));
-                    Ok(())
-                })
+                self.switch_choice(&input.peer, command[1..].parse::<usize>().unwrap() - 1)
+                    .await
             }
-            "/status" => {
-                let state = self.store.read()?;
+            "/status" => self.store.update(|state| {
+                let thread_id = state.bindings.get(&input.peer).cloned();
                 let runs = state
                     .runs
                     .values()
@@ -219,11 +200,28 @@ impl Bridge {
                 } else {
                     format!("\nPending interactions: {}", requests.join(", "))
                 };
-                self.reply(
-                    &input.peer,
-                    format!("Current thread: {current}\n{active}{pending}"),
-                )
-            }
+                let progress_text = state
+                    .runs
+                    .values_mut()
+                    .filter(|run| {
+                        thread_id.as_deref() == Some(run.thread_id.as_str())
+                            && run.peer == input.peer
+                    })
+                    .filter_map(flush_progress)
+                    .collect::<Vec<_>>();
+                let summary = format!("Current thread: {current}\n{active}{pending}");
+                let text = if progress_text.is_empty() {
+                    summary
+                } else {
+                    format!("{}\n\n{summary}", progress_text.join("\n\n"))
+                };
+                if let Some(thread_id) = thread_id {
+                    enqueue_thread(state, &input.peer, &thread_id, text);
+                } else {
+                    enqueue(state, &input.peer, text);
+                }
+                Ok(())
+            }),
             "/stop" => {
                 if args.len() > 1 {
                     bail!("Usage: /stop [threadId]");
@@ -234,7 +232,7 @@ impl Bridge {
                     .find(|r| Some(r.thread_id.as_str()) == id && r.peer == input.peer && r.active())
                     .filter(|r| r.turn_id.is_some())
                     .ok_or_else(|| anyhow!(
-                        "No known active turn. Check /status or select the thread again with /switch <threadId>."
+                        "No known active turn. Check /status or select the thread again with /1 through /9."
                     ))?;
                 self.mutate(
                     "turn/interrupt",
@@ -251,7 +249,7 @@ impl Bridge {
             "/help" => self.reply(
                 &input.peer,
                 concat!(
-                    "/new\n\n/list\n\n/switch <1-10 | threadId>\n\n/effort [level]\n\n/status\n\n",
+                    "/new\n\n/list\n\n/1 … /9\n\n/effort [level]\n\n/status\n\n",
                     "/stop [threadId]\n\n/approve <code>\n\n",
                     "/reject <code>\n\n/answer <code> <content>"
                 ),
@@ -265,7 +263,7 @@ impl Bridge {
                 }
                 let id = thread_id.ok_or_else(|| {
                     anyhow!(
-                        "Use /new to create a thread, or /list then /switch <number> to choose one."
+                        "Use /new to create a thread, or /list then /1 through /9 to choose one."
                     )
                 })?;
                 self.send_input(entry, &id).await
@@ -323,7 +321,7 @@ impl Bridge {
                 self.reply_thread(
                     &peer,
                     &id,
-                    format!("Subscription failed: {error}. Check /status or /switch {id}."),
+                    format!("Subscription failed: {error}. Check /status or /1 through /9 ({id})."),
                 )?;
             }
         }
@@ -336,7 +334,7 @@ impl Bridge {
         let mut seen = HashSet::new();
         let mut cursor: Option<String> = None;
         loop {
-            let mut params = json!({"cwd":self.cwd,"limit":10-choices.len(),"sortKey":"updated_at","sortDirection":"desc"});
+            let mut params = json!({"cwd":self.cwd,"limit":9-choices.len(),"sortKey":"updated_at","sortDirection":"desc"});
             if let Some(c) = &cursor {
                 params["cursor"] = Value::String(c.clone());
             }
@@ -361,12 +359,12 @@ impl Bridge {
                         thread_id: id.into(),
                         title,
                     });
-                    if choices.len() >= 10 {
+                    if choices.len() >= 9 {
                         break;
                     }
                 }
             }
-            if choices.len() >= 10 {
+            if choices.len() >= 9 {
                 break;
             }
             cursor = next_cursor(&page);
@@ -396,11 +394,30 @@ impl Bridge {
                 "No threads in this directory. Use /new to create one.".into()
             } else {
                 format!(
-                    "Recent threads:\n\n{}\n\n/switch <number>",
+                    "Recent threads:\n\n{}\n\nSend /1 through /9 to select a thread.",
                     rows.join("\n\n")
                 )
             };
             enqueue(s, peer, text);
+            Ok(())
+        })
+    }
+
+    async fn switch_choice(&self, peer: &str, index: usize) -> Result<()> {
+        let (id, title) = {
+            let state = self.store.read()?;
+            let choice = state
+                .switch_choices
+                .get(peer)
+                .and_then(|choices| choices.get(index))
+                .ok_or_else(|| anyhow!("Invalid selection. Use /list, then /1 through /9."))?;
+            (choice.thread_id.clone(), choice.title.clone())
+        };
+        let thread = self.resume(&id).await?;
+        self.synchronize_runtime(peer, &thread).await?;
+        self.store.update(|state| {
+            select_thread(state, peer, &id);
+            enqueue(state, peer, format!("Switched to: {title}"));
             Ok(())
         })
     }
@@ -546,7 +563,7 @@ impl Bridge {
             .values()
             .any(|r| r.thread_id == thread_id && r.active())
         {
-            return self.reply_thread(&input.peer, thread_id,"Thread is busy or its status is unknown. Wait, /stop, or select it again with /switch <threadId>. This input was not submitted.");
+            return self.reply_thread(&input.peer, thread_id,"Thread is busy or its status is unknown. Wait, /stop, or select it again with /1 through /9. This input was not submitted.");
         }
         let resumed = self.resumed.lock().unwrap().contains(thread_id);
         if !resumed {
@@ -559,7 +576,7 @@ impl Bridge {
                 .values()
                 .any(|r| r.thread_id == thread_id && r.active())
             {
-                return self.reply_thread(&input.peer, thread_id,"Thread is not ready for a new turn. This input was not submitted. Check /status or select it again with /switch <threadId>.");
+                return self.reply_thread(&input.peer, thread_id,"Thread is not ready for a new turn. This input was not submitted. Check /status or select it again with /1 through /9.");
             }
         }
         let run = Run {
@@ -744,6 +761,10 @@ impl Bridge {
                 .codex
                 .respond(rpc_id, json!({"currentTimeAt":now_ms()/1000}))
                 .await;
+        }
+        // Dynamic tools belong to their native client, not to WeChat interactions.
+        if message.method == "item/tool/call" {
+            return Ok(());
         }
         let params = &message.params;
         let state = self.store.read()?;
@@ -1252,13 +1273,73 @@ fn format_duration(duration: Option<f64>) -> String {
     }
 }
 fn queue_agent_message(state: &mut State, run: &mut Run, id: &str) {
-    if let Some(item) = run.items.get_mut(id)
-        && !item.queued
-        && !item.text.is_empty()
-    {
-        enqueue_thread(state, &run.peer, &run.thread_id, item.text.clone());
-        item.queued = true;
+    let Some(item) = run.items.get_mut(id) else {
+        return;
+    };
+    if item.queued || item.text.is_empty() {
+        return;
     }
+    item.queued = true;
+    if state.bindings.get(&run.peer) != Some(&run.thread_id) {
+        return;
+    }
+    let text = item.text.clone();
+    let final_answer = item
+        .phase
+        .as_deref()
+        .is_none_or(|phase| phase == "final_answer");
+    if final_answer {
+        if let Some(progress) = flush_progress(run) {
+            enqueue_thread(state, &run.peer, &run.thread_id, progress);
+        }
+        if enqueue_thread(state, &run.peer, &run.thread_id, text) {
+            run.final_outbound_id = state.outbox.last().map(|message| message.id.clone());
+        }
+    } else {
+        run.progress_count = run.progress_count.saturating_add(1);
+        if run.progress_count <= IMMEDIATE_PROGRESS_LIMIT {
+            enqueue_thread(state, &run.peer, &run.thread_id, text);
+        } else {
+            item.status_eligible = true;
+            run.omitted_count = run.omitted_count.saturating_add(1);
+            if run.omitted_count == 1 {
+                enqueue_thread(state, &run.peer, &run.thread_id, OMITTED_PROGRESS_NOTICE);
+            }
+        }
+    }
+}
+
+fn flush_progress(run: &mut Run) -> Option<String> {
+    let mut items = run
+        .items
+        .iter()
+        .filter(|(_, item)| {
+            item.status_eligible
+                && !item.status_reported
+                && !item.text.is_empty()
+                && item.phase.as_deref() != Some("final_answer")
+        })
+        .map(|(id, item)| (id.clone(), item.text.clone()))
+        .collect::<Vec<_>>();
+    if items.is_empty() {
+        run.progress_count = 0;
+        run.omitted_count = 0;
+        return None;
+    }
+    let tail = items.split_off(items.len().saturating_sub(5));
+    for item in run.items.values_mut().filter(|item| item.status_eligible) {
+        item.status_reported = true;
+    }
+    let omitted = run.omitted_count;
+    run.progress_count = 0;
+    run.omitted_count = 0;
+    Some(format!(
+        "[omitted {omitted} messages]\n\n{}",
+        tail.into_iter()
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    ))
 }
 fn hydrate_item(state: &mut State, run: &mut Run, value: &Value) {
     if value["type"] == "agentMessage"
@@ -1323,12 +1404,17 @@ fn complete(state: &mut State, run: &mut Run, turn: &Value, recovered: bool) {
     } else {
         String::new()
     };
-    enqueue_thread(
-        state,
-        &run.peer,
-        &run.thread_id,
-        format!("[{status} in {}]{detail}", format_duration(run.duration_ms)),
-    );
+    let completion = format!("[{status} in {}]{detail}", format_duration(run.duration_ms));
+    if let Some(final_id) = run.final_outbound_id.take()
+        && let Some(message) = state.outbox.iter_mut().find(|message| {
+            message.id == final_id && !message.send_started && message.attempts == 0
+        })
+    {
+        message.text.push_str("\n\n---\n\n");
+        message.text.push_str(&completion);
+    } else {
+        enqueue_thread(state, &run.peer, &run.thread_id, completion);
+    }
     state.interactions.retain(|_, r| {
         r.thread_id != run.thread_id || (r.turn_id.is_some() && r.turn_id != run.turn_id)
     });

@@ -107,23 +107,25 @@ fn checkpoint(store: &Store, codex: &MockCodex) -> Value {
 }
 
 // Keep the captured TS fixture intact. The Rust command interface deliberately
-// moved its bare /switch listing to /list. Selected-thread-only delivery is
-// separately asserted below and in the bridge/runtime regression tests.
+// moved listing to /list and selection to /1 through /9. Selected-thread-only
+// delivery is separately asserted below and in the bridge/runtime tests.
 fn current_command_interface(value: &mut Value) {
     match value {
         Value::String(text) => {
             *text = if text == "/switch" {
                 "/list".into()
             } else {
-                text.replace("Use /switch to list threads", "Use /list to list threads")
-                    .replace(
-                        "Usage: /switch [1-10 | threadId]",
-                        "Usage: /switch <1-10 | threadId>",
-                    )
-                    .replace(
-                        "Wait, /stop, or /recover before continuing.",
-                        "Wait, /stop, or select it again with /switch <threadId>.",
-                    )
+                text.replace(
+                    "Invalid selection. Use /switch to list threads, then /switch <number>.",
+                    "Invalid selection. Use /list, then /1 through /9.",
+                )
+                .replace("Usage: /switch [1-10 | threadId]", "Usage: /1")
+                .replace(
+                    "Wait, /stop, or /recover before continuing.",
+                    "Wait, /stop, or select it again with /1 through /9.",
+                )
+                .replace("\n\n10. Title 10", "")
+                .replace("/switch <number>", "Send /1 through /9 to select a thread.")
             };
         }
         Value::Array(values) => values.iter_mut().for_each(current_command_interface),
@@ -142,6 +144,18 @@ async fn rust_matches_actual_typescript_golden_behavior() {
     let mut checked = 0;
     for scenario in scenarios {
         let name = scenario["name"].as_str().unwrap();
+        // Raw-ID switching was removed. Seed a saved list for those scenarios
+        // so the new command still exercises the exact captured native RPCs.
+        let saved_choices = match name {
+            "failed-switch-and-foreign-directory-preserve-binding" => json!({"alice":[
+                {"threadId":"foreign","title":"foreign"},
+                {"threadId":"B","title":"B"}
+            ]}),
+            "busy-input-is-not-submitted-and-old-run-survives-switch" => {
+                json!({"alice":[{"threadId":"B","title":"B"}]})
+            }
+            _ => json!({}),
+        };
         let store = Arc::new(Store::memory().unwrap());
         let codex = Arc::new(MockCodex::new(
             scenario["responses"]
@@ -157,6 +171,7 @@ async fn rust_matches_actual_typescript_golden_behavior() {
         );
         store
             .update(|state| {
+                state.switch_choices = serde_json::from_value(saved_choices.clone()).unwrap();
                 if let Some(bindings) = scenario["bindings"].as_object() {
                     for (peer, thread_id) in bindings {
                         state
@@ -173,6 +188,21 @@ async fn rust_matches_actual_typescript_golden_behavior() {
                 *codex.responses.lock().unwrap() = responses.clone();
             }
             if let Some(text) = step["input"].as_str() {
+                let text = match text {
+                    "/switch 0" => "/0",
+                    "/switch 1" => "/1",
+                    "/switch 2" => "/2",
+                    "/switch 11" => "/11",
+                    "/switch A B" => "/1 A B",
+                    "/switch foreign" => "/1",
+                    "/switch B"
+                        if name == "failed-switch-and-foreign-directory-preserve-binding" =>
+                    {
+                        "/2"
+                    }
+                    "/switch B" => "/1",
+                    other => other,
+                };
                 sequence += 1;
                 let id = sequence.to_string();
                 store
@@ -197,6 +227,40 @@ async fn rust_matches_actual_typescript_golden_behavior() {
                     .unwrap();
             }
             let mut expected = step["expected"].clone();
+            if saved_choices
+                .as_object()
+                .is_some_and(|choices| !choices.is_empty())
+            {
+                expected["switchChoices"] = saved_choices.clone();
+            }
+            if name == "new-thread-and-command-validation" && index >= 2 {
+                // /0 is now an unknown command; missing saved choices are still
+                // checked by /1 in the following captured step.
+                expected["messages"][2]["text"] =
+                    json!("Request failed: Unknown command. Use /help for commands.");
+                expected["inbox"][2]["error"] = json!("Unknown command. Use /help for commands.");
+            }
+            if name == "numbered-switch-snapshot-survives-unrelated-session-list" {
+                expected["switchChoices"]["alice"]
+                    .as_array_mut()
+                    .unwrap()
+                    .truncate(9);
+                for call in expected["calls"].as_array_mut().unwrap() {
+                    if call["method"] == "thread/list" {
+                        match call["params"]["limit"].as_u64() {
+                            Some(10) => call["params"]["limit"] = json!(9),
+                            Some(2) => call["params"]["limit"] = json!(1),
+                            _ => {}
+                        }
+                    }
+                }
+                if index >= 4 {
+                    expected["messages"][3]["text"] =
+                        json!("Request failed: Unknown command. Use /help for commands.");
+                    expected["inbox"][3]["error"] =
+                        json!("Unknown command. Use /help for commands.");
+                }
+            }
             if name == "numbered-switch-snapshot-survives-unrelated-session-list" && index >= 2 {
                 // The captured TS /sessions command has been removed in Rust.
                 // Rejection must leave the saved numeric list and binding intact.
@@ -228,6 +292,42 @@ async fn rust_matches_actual_typescript_golden_behavior() {
                                 text.starts_with("Thread is busy or its status is unknown.")
                             })
                     });
+            }
+            if name == "all-assistant-phases-authoritative-whitespace-and-native-zero-duration"
+                && index == 7
+            {
+                let messages = expected["messages"].as_array_mut().unwrap();
+                if messages.len() >= 2
+                    && messages[messages.len() - 2]["text"] == "legacy text"
+                    && messages[messages.len() - 1]["text"] == "[done in 0.0s]"
+                {
+                    let done = messages.pop().unwrap()["text"].clone();
+                    messages.last_mut().unwrap()["text"] =
+                        json!(format!("legacy text\n\n---\n\n{}", done.as_str().unwrap()));
+                }
+            }
+            if matches!(
+                name,
+                "interrupted-full-items-replace-unpublished-deltas"
+                    | "unix-second-native-timestamps-control-completion-duration"
+            ) && index >= 2
+            {
+                let messages = expected["messages"].as_array_mut().unwrap();
+                if messages.len() >= 2
+                    && messages.last().is_some_and(|message| {
+                        message["text"]
+                            .as_str()
+                            .is_some_and(|text| text.starts_with('['))
+                    })
+                {
+                    let done = messages.pop().unwrap()["text"].as_str().unwrap().to_owned();
+                    let previous = messages.last_mut().unwrap()["text"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    messages.last_mut().unwrap()["text"] =
+                        json!(format!("{previous}\n\n---\n\n{done}"));
+                }
             }
             assert_eq!(
                 checkpoint(&store, &codex),
