@@ -18,6 +18,7 @@ Codex keeps the harness: model access, tools, project instructions, skills, perm
 
 - **Native sessions.** Create a thread from WeChat or resume an existing one. Open that same thread in the Codex CLI.
 - **Quick switching.** `/list` shows up to nine recent titles. `/3` selects the third entry from that saved list, even after a restart or changes to the recent-session order.
+- **Native model selection.** `/model` lists available models for the selected thread. Change the model alone or set its reasoning effort in the same command.
 - **Native reasoning effort.** `/effort` lists the selected thread's model-supported levels. `/effort high` updates the native thread setting for subsequent turns.
 - **Compact delivery.** The first five commentary or partial-answer messages arrive immediately. Later progress is summarized by an English omission notice; `/status` or a final answer flushes the latest five omitted messages in one combined message. A final answer and its `[done in 30.1s]` notice are combined with `---` when possible. Switching threads stops delivery from the previous thread while its native task continues.
 - **Native interactions.** Handle command/file approvals, permission requests, questions and MCP forms using short reply codes. Other Codex clients can resolve the same requests.
@@ -28,9 +29,9 @@ Codex keeps the harness: model access, tools, project instructions, skills, perm
 
 The supported deployment is a **Linux user systemd service**, running as the same user as Codex. The full [deployment guide](docs/deployment.md) covers initial setup, QR login, logs, upgrades and recovery.
 
-You need a working native Codex installation with its shared App Server running, and a WeChat account with ClawBot access. The protocol baseline tested here is Codex **0.162.1**.
+You need a working native Codex installation with its shared App Server running, and a WeChat account with ClawBot access. The protocol baseline tested here is Codex **0.178.0**.
 
-For Linux x86_64 or aarch64 with glibc 2.39+, use the [v0.2.0 prebuilt release](https://github.com/kites262/codex-wechat/releases/tag/v0.2.0). Follow the [download and checksum verification steps](docs/deployment.md#2-download-and-install), then continue from the extracted package directory. The archive includes the binary, service files and documentation.
+For Linux x86_64 or aarch64 with glibc 2.39+, use the [v0.3.0 prebuilt release](https://github.com/kites262/codex-wechat/releases/tag/v0.3.0). Follow the [download and checksum verification steps](docs/deployment.md#2-download-and-install), then continue from the extracted package directory. The archive includes the binary, service files and documentation.
 
 For older GNU/Linux systems or another architecture, build and install a source checkout on the target machine:
 
@@ -72,7 +73,8 @@ Start with `/new`, or use `/list` and `/3` to select an existing thread, then se
 | `/new` | Create and select a native thread in the configured project |
 | `/list` | Show up to nine recent titles, numbered 1–9 |
 | `/1` … `/9` | Select the corresponding entry from the last displayed list |
-| `/status` | Show the selected thread, active turns, interaction codes and flush the latest five omitted progress messages |
+| `/` or `/status` | Show the selected thread title, model, reasoning effort, running status and pending interaction codes. Include the latest five omitted updates |
+| `/model [model] [effort]` | List available models, or select a model with an optional reasoning effort |
 | `/effort [level]` | List supported reasoning-effort levels, or set one for subsequent turns |
 | `/stop [threadId]` | Interrupt the selected or specified active turn |
 | `/approve <code>` | Accept a native approval or completed URL interaction |
@@ -102,6 +104,8 @@ final answer
 
 [done in 30.1s]
 ```
+
+Use `/model` to see the models available from the selected thread's provider. The current model is marked with `*`. Copy a name from the list, for example `/model gpt-5.5`, to let Codex handle the effort setting. Use `/model gpt-5.5 high` to set both values together when the target model supports `high`.
 
 Use `/effort` after selecting a thread to see its current model's supported levels. The current value is marked with `*` when available. Pass an advertised level, such as `/effort high`, to change it. The bridge validates the level against the native model list and confirms success after Codex reports the updated thread setting. The change applies to subsequent turns; an active turn continues with its existing setting. Codex owns this setting, with no separate effort configuration in the bridge.
 

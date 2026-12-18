@@ -108,7 +108,8 @@ async fn main() -> Result<()> {
   let state=store.read()?;
   let choices=&state.switch_choices["native-probe"];
   let index=choices.iter().position(|c|c.thread_id==id).context("Probe thread missing in numbered list")?;
-  input(&store,&bridge,"select",&format!("/switch {}",index+1)).await?;
+  let selection=format!("/{}",index+1);
+  input(&store,&bridge,"select",&selection).await?;
   // Switching focus must mute a real native turn without interrupting it.
   input(&store,&bridge,"muted-turn","This task verifies background completion. Reply only CW_RUST_MUTED_OK. Do not use tools.").await?;
   let muted=store.read()?.runs.values().last().context("Missing muted probe run")?.clone();
@@ -128,7 +129,7 @@ async fn main() -> Result<()> {
   let muted_history=observer.request("thread/read",json!({"threadId":id,"includeTurns":true})).await?;
   anyhow::ensure!(muted_history.to_string().contains("CW_RUST_MUTED_OK"),"Background result missing from native history");
   anyhow::ensure!(store.read()?.outbox.iter().all(|m|!m.text.contains("CW_RUST_MUTED_OK")&&!m.text.starts_with("[done in ")),"Unselected task leaked to WeChat outbox");
-  input(&store,&bridge,"return",&format!("/switch {id}")).await?;
+  input(&store,&bridge,"return",&selection).await?;
   anyhow::ensure!(store.read()?.outbox.iter().all(|m|!m.text.contains("CW_RUST_MUTED_OK")),"Returning replayed muted output");
   println!("{}",serde_json::to_string_pretty(&json!({"threadId":id,"bridgeStatus":first.status,"nativeStatus":second.status,"nativeHistoryVisible":visible,"numericSwitch":true,"switchedAwayTaskCompleted":true,"mutedOutputRemainsInNativeHistory":true,"unselectedOutputSuppressed":true,"realWechatSent":false,"messages":store.read()?.outbox.iter().map(|m|&m.text).collect::<Vec<_>>()}))?);
   Ok::<_,anyhow::Error>(())

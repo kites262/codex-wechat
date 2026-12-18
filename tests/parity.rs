@@ -233,6 +233,15 @@ async fn rust_matches_actual_typescript_golden_behavior() {
             {
                 expected["switchChoices"] = saved_choices.clone();
             }
+            if step["input"] == "/status" {
+                // Rust reads the selected thread instead of printing saved IDs.
+                expected["messages"][2]["text"] = json!(
+                    "Thread: (untitled)\n\nModel: Unknown\n\nEffort: Unknown\n\nStatus: Idle"
+                );
+                expected["calls"].as_array_mut().unwrap().push(json!({
+                    "method":"thread/read","params":{"threadId":"A","includeTurns":false}
+                }));
+            }
             if name == "new-thread-and-command-validation" && index >= 2 {
                 // /0 is now an unknown command; missing saved choices are still
                 // checked by /1 in the following captured step.

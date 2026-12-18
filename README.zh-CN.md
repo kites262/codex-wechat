@@ -10,6 +10,7 @@ Rust 编写的微信 ClawBot 消息桥，连接本机已有的 Codex 共享 App 
 
 - 微信创建的会话可以在 Codex CLI 恢复，CLI 或桌面发起的同会话任务也能回传微信。
 - `/list` 按 1–9 序号显示最近会话标题；`/3` 选择上次列表的第 3 项。列表映射持久保存，重启和排序变化不会改变目标。
+- `/model` 列出当前会话可选的模型，切换时可以同时指定推理档位。
 - `/effort` 显示当前会话模型支持的推理档位；`/effort high` 修改原生会话设置，对后续任务生效。
 - 精简消息投递：每轮前 5 条 commentary、partial_answer 立即发送；之后发送英文省略提示，后续进度保存在原生状态中。`/status` 或 final 产生时，将未发送进度的尾 5 条合并发送。Final 和结束提示尽可能用 `---` 合并在同一条消息中。切换后原会话停止向微信投递，原生任务继续执行。
 - 审批、权限申请、用户提问和 MCP 表单通过原生请求编号交互，其他 Codex 客户端完成后编号失效。
@@ -20,9 +21,9 @@ Rust 编写的微信 ClawBot 消息桥，连接本机已有的 Codex 共享 App 
 
 官方部署方式是 **Linux 用户级 systemd 服务**，与本机 Codex 使用同一个用户。完整步骤见 [部署教程](docs/deployment.md)。
 
-需要可用的原生 Codex 及正在运行的共享 App Server，以及支持 ClawBot 的微信账号。已验证的 Codex 协议基线为 0.162.1。
+需要可用的原生 Codex 及正在运行的共享 App Server，以及支持 ClawBot 的微信账号。已验证的 Codex 协议基线为 0.178.0。
 
-Linux x86_64 或 aarch64 且 glibc 2.39+ 的系统，推荐使用 [v0.2.0 预编译包](https://github.com/kites262/codex-wechat/releases/tag/v0.2.0)。按[下载与校验步骤](docs/deployment.md#2-download-and-install)操作后，在解压目录继续安装；包中已包含程序、服务文件和文档。
+Linux x86_64 或 aarch64 且 glibc 2.39+ 的系统，推荐使用 [v0.3.0 预编译包](https://github.com/kites262/codex-wechat/releases/tag/v0.3.0)。按[下载与校验步骤](docs/deployment.md#2-download-and-install)操作后，在解压目录继续安装；包中已包含程序、服务文件和文档。
 
 旧版 GNU/Linux 或其他架构可在目标机器上从项目源码构建并安装：
 
@@ -62,7 +63,8 @@ journalctl --user -u codex-wechat.service -f
 | `/new` | 新建并选择原生会话，显示会话 ID |
 | `/list` | 显示当前项目最近 9 个会话的编号和标题 |
 | `/1` … `/9` | 切换到上次列表中对应编号的会话 |
-| `/status` | 查看绑定、运行状态、待交互编号并发送未发送进度的尾 5 条 |
+| `/` 或 `/status` | 查看当前会话标题、模型、推理档位、运行状态和待交互短码，并补发最近 5 条未发送的进度 |
+| `/model [model] [effort]` | 列出可用模型，或切换模型并按需指定推理档位 |
 | `/effort [level]` | 列出模型支持的推理档位，或修改后续任务的档位 |
 | `/stop [threadId]` | 中断当前或指定会话的任务 |
 | `/approve <code>` | 批准原生交互 |
@@ -71,6 +73,8 @@ journalctl --user -u codex-wechat.service -f
 | `/help` | 查看命令 |
 
 选择会话后直接发送文字即可。`/1` 至 `/9` 对应最近一次成功的 `/list`，重新执行 `/list` 会更新编号映射。每轮前 5 条过程消息立即发送，后续由 `/status` 或 final 前的尾 5 条摘要补发；Final 和结束提示尽可能合并发送。Bridge 提示使用英文；模型正文、会话标题与原生问题保留原始语言。普通消息没有会话或任务前缀。
+
+选中会话后，`/model` 列出该会话的服务商提供的可选模型，当前模型标记为 `*`。使用列表中的名称，例如 `/model gpt-5.5`，只切换模型，档位由 Codex 处理。若目标模型支持 `high`，可以用 `/model gpt-5.5 high` 同时设置模型和档位。
 
 选中会话后，`/effort` 会列出其当前模型支持的档位，并在已知的当前值后标记 `*`。使用列表中的档位，例如 `/effort high`，即可修改。Bridge 根据原生模型列表校验参数，收到 Codex 的会话设置更新通知后才确认成功。新设置对后续任务生效，正在执行的任务沿用原设置。档位由 Codex 保存，bridge 不另存一份配置。
 
