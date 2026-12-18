@@ -64,8 +64,10 @@ impl Bridge {
         let saved = self.store.update(|s| {
             let thread_id = if saved.message.notice.is_none()
                 && (!saved.message.text.trim_start().starts_with('/')
-                    || saved.message.text.split_whitespace().next() == Some("/effort"))
-            {
+                    || matches!(
+                        saved.message.text.split_whitespace().next(),
+                        Some("/effort" | "/model")
+                    )) {
                 s.bindings.get(&saved.message.peer).cloned()
             } else {
                 None
@@ -98,12 +100,11 @@ impl Bridge {
                     e.status = if unknown { "unknown" } else { "done" }.into();
                     e.error = Some(error.to_string());
                     let text = if unknown {
-                        let check =
-                            if saved.message.text.split_whitespace().next() == Some("/effort") {
-                                "Use /effort to check the current setting."
-                            } else {
-                                "Check /status before continuing."
-                            };
+                        let check = match saved.message.text.split_whitespace().next() {
+                            Some("/effort") => "Use /effort to check the current setting.",
+                            Some("/model") => "Use /model to check the current setting.",
+                            _ => "Check /status before continuing.",
+                        };
                         format!(
                             "Outcome unknown: {error}\n{check} This request will not be replayed."
                         )
@@ -150,8 +151,11 @@ impl Bridge {
                 }
                 self.list_recent(&input.peer).await
             }
-            "/effort" => {
-                if args.len() > 1 {
+            "/model" | "/effort" => {
+                if command == "/model" && args.len() > 2 {
+                    bail!("Usage: /model [model] [effort]");
+                }
+                if command == "/effort" && args.len() > 1 {
                     bail!("Usage: /effort [level]");
                 }
                 let id = entry.thread_id.as_deref().ok_or_else(|| {
@@ -159,7 +163,12 @@ impl Bridge {
                         "Use /new to create a thread, or /list then /1 through /9 to choose one."
                     )
                 })?;
-                self.effort(&input.peer, id, args.first().copied()).await
+                let thread = self.settings_thread(id, !args.is_empty()).await?;
+                if command == "/model" {
+                    self.model(&input.peer, id, &thread, args).await
+                } else {
+                    self.effort(&input.peer, id, &thread, args.first().copied()).await
+                }
             }
             "/1" | "/2" | "/3" | "/4" | "/5" | "/6" | "/7" | "/8" | "/9" => {
                 if !args.is_empty() {
@@ -168,60 +177,12 @@ impl Bridge {
                 self.switch_choice(&input.peer, command[1..].parse::<usize>().unwrap() - 1)
                     .await
             }
-            "/status" => self.store.update(|state| {
-                let thread_id = state.bindings.get(&input.peer).cloned();
-                let runs = state
-                    .runs
-                    .values()
-                    .filter(|r| r.peer == input.peer && r.active())
-                    .map(|r| {
-                        format!(
-                            "{} / {}: {}",
-                            r.thread_id,
-                            r.turn_id.as_deref().unwrap_or("pending"),
-                            r.status
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                let requests = state
-                    .interactions
-                    .values()
-                    .filter(|r| r.peer == input.peer)
-                    .map(|r| r.code.clone())
-                    .collect::<Vec<_>>();
-                let current = thread_id.as_deref().unwrap_or("none; use /new or /list");
-                let active = if runs.is_empty() {
-                    "No active turns.".into()
-                } else {
-                    runs.join("\n")
-                };
-                let pending = if requests.is_empty() {
-                    String::new()
-                } else {
-                    format!("\nPending interactions: {}", requests.join(", "))
-                };
-                let progress_text = state
-                    .runs
-                    .values_mut()
-                    .filter(|run| {
-                        thread_id.as_deref() == Some(run.thread_id.as_str())
-                            && run.peer == input.peer
-                    })
-                    .filter_map(flush_progress)
-                    .collect::<Vec<_>>();
-                let summary = format!("Current thread: {current}\n{active}{pending}");
-                let text = if progress_text.is_empty() {
-                    summary
-                } else {
-                    format!("{}\n\n{summary}", progress_text.join("\n\n"))
-                };
-                if let Some(thread_id) = thread_id {
-                    enqueue_thread(state, &input.peer, &thread_id, text);
-                } else {
-                    enqueue(state, &input.peer, text);
+            "/" | "/status" => {
+                if !args.is_empty() {
+                    bail!("Usage: {command}");
                 }
-                Ok(())
-            }),
+                self.status(&input.peer, thread_id.as_deref()).await
+            }
             "/stop" => {
                 if args.len() > 1 {
                     bail!("Usage: /stop [threadId]");
@@ -249,7 +210,7 @@ impl Bridge {
             "/help" => self.reply(
                 &input.peer,
                 concat!(
-                    "/new\n\n/list\n\n/1 … /9\n\n/effort [level]\n\n/status\n\n",
+                    "/new\n\n/list\n\n/1 … /9\n\n/model [model] [effort]\n\n/effort [level]\n\n/ or /status\n\n",
                     "/stop [threadId]\n\n/approve <code>\n\n",
                     "/reject <code>\n\n/answer <code> <content>"
                 ),
@@ -328,6 +289,60 @@ impl Bridge {
         Ok(())
     }
 
+    async fn status(&self, peer: &str, thread_id: Option<&str>) -> Result<()> {
+        let Some(id) = thread_id else {
+            return self.reply(peer, "No thread selected. Use /new or /list.");
+        };
+        // Keep buffered progress accessible even when the native read fails.
+        let thread = self.settings_thread(id, false).await.ok();
+        self.store.update(|state| {
+            if state.bindings.get(peer).map(String::as_str) != Some(id) {
+                return Ok(());
+            }
+            let title = thread
+                .as_ref()
+                .map(thread_title)
+                .or_else(|| {
+                    state
+                        .switch_choices
+                        .get(peer)?
+                        .iter()
+                        .find(|choice| choice.thread_id == id)
+                        .map(|choice| choice.title.clone())
+                })
+                .unwrap_or_else(|| "Unknown".into());
+            let thread = thread.as_ref().unwrap_or(&Value::Null);
+            let model = string(thread, "model").unwrap_or("Unknown");
+            let effort = string(thread, "reasoningEffort").unwrap_or("Unknown");
+            let status = match string(&thread["status"], "type") {
+                Some("active") => "Running",
+                Some("idle" | "notLoaded") => "Idle",
+                Some("systemError") => "Error",
+                _ => "Unknown",
+            };
+            let mut parts = state
+                .runs
+                .values_mut()
+                .filter(|run| run.thread_id == id && run.peer == peer)
+                .filter_map(flush_progress)
+                .collect::<Vec<_>>();
+            parts.push(format!(
+                "Thread: {title}\n\nModel: {model}\n\nEffort: {effort}\n\nStatus: {status}"
+            ));
+            let requests = state
+                .interactions
+                .values()
+                .filter(|r| r.peer == peer && r.thread_id == id)
+                .map(|r| r.code.as_str())
+                .collect::<Vec<_>>();
+            if !requests.is_empty() {
+                parts.push(format!("Pending interactions: {}", requests.join(", ")));
+            }
+            enqueue_thread(state, peer, id, parts.join("\n\n"));
+            Ok(())
+        })
+    }
+
     async fn list_recent(&self, peer: &str) -> Result<()> {
         let mut choices = Vec::new();
         let mut ids = HashSet::new();
@@ -348,16 +363,9 @@ impl Bridge {
                         continue;
                     }
                     ids.insert(id.to_owned());
-                    let title = string(row, "name")
-                        .filter(|v| !v.trim().is_empty())
-                        .or_else(|| string(row, "preview").filter(|v| !v.trim().is_empty()))
-                        .unwrap_or("(untitled)")
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ");
                     choices.push(ThreadChoice {
                         thread_id: id.into(),
-                        title,
+                        title: thread_title(row),
                     });
                     if choices.len() >= 9 {
                         break;
@@ -422,87 +430,102 @@ impl Bridge {
         })
     }
 
-    async fn effort(&self, peer: &str, thread_id: &str, requested: Option<&str>) -> Result<()> {
-        let thread = if requested.is_some() && !self.resumed.lock().unwrap().contains(thread_id) {
-            self.resume(thread_id).await?
-        } else {
-            self.checked_thread(
-                &self
-                    .codex
-                    .request(
-                        "thread/read",
-                        json!({"threadId":thread_id,"includeTurns":false}),
-                    )
-                    .await?,
-                Some(thread_id),
-            )?
-        };
-        let model = string(&thread, "model")
-            .filter(|model| !model.is_empty())
-            .ok_or_else(|| anyhow!("Codex did not report the current thread's model."))?;
-        let levels = self.effort_levels(model).await?;
-        let current = string(&thread, "reasoningEffort");
-        let Some(level) = requested else {
-            let rows = levels
-                .iter()
-                .map(|level| format!("{level}{}", if current == Some(level) { " *" } else { "" }))
-                .collect::<Vec<_>>();
-            let marker = if current.is_some_and(|value| levels.iter().any(|level| level == value)) {
-                "\n\n* current"
-            } else {
-                ""
-            };
+    async fn settings_thread(&self, thread_id: &str, updating: bool) -> Result<Value> {
+        if updating && !self.resumed.lock().unwrap().contains(thread_id) {
+            return self.resume(thread_id).await;
+        }
+        let result = self
+            .codex
+            .request(
+                "thread/read",
+                json!({"threadId":thread_id,"includeTurns":false}),
+            )
+            .await?;
+        self.checked_thread(&result, Some(thread_id))
+    }
+
+    async fn model(
+        &self,
+        peer: &str,
+        thread_id: &str,
+        thread: &Value,
+        args: &[&str],
+    ) -> Result<()> {
+        let models = self.model_catalog(thread, false).await?;
+        let current = string(thread, "model");
+        let Some(&model) = args.first() else {
+            if models.is_empty() {
+                bail!("No models are available for this thread.");
+            }
+            let list = settings_list(models.keys(), current);
             return self.reply_thread(
                 peer,
                 thread_id,
-                format!(
-                    "Reasoning effort ({model}):\n\n{}{marker}\n\n/effort <level>",
-                    rows.join("\n\n")
-                ),
+                format!("Models:\n\n{list}\n\n/model <model> [effort]"),
             );
         };
-        if !levels.iter().any(|supported| supported == level) {
-            bail!(
-                "Unsupported effort: {level}. Supported: {}.",
-                levels.join(", ")
-            );
+        let entry = models.get(model).ok_or_else(|| {
+            anyhow!("Unsupported model: {model}. Use /model to list available models.")
+        })?;
+        let effort = args.get(1).copied();
+        if let Some(level) = effort {
+            validate_effort(&effort_levels(entry, model)?, level)?;
         }
+        let selection = match effort {
+            Some(level) => format!("{model} (effort: {level})"),
+            None => model.to_owned(),
+        };
+        if current == Some(model)
+            && effort.is_none_or(|level| string(thread, "reasoningEffort") == Some(level))
+        {
+            return self.reply_thread(peer, thread_id, format!("Model is already {selection}."));
+        }
+        self.update_settings(peer, thread_id, Some(model), effort)
+            .await?;
+        self.reply_thread(
+            peer,
+            thread_id,
+            format!("Model set to {selection} for subsequent turns."),
+        )
+    }
+
+    async fn effort(
+        &self,
+        peer: &str,
+        thread_id: &str,
+        thread: &Value,
+        requested: Option<&str>,
+    ) -> Result<()> {
+        let model = string(thread, "model")
+            .filter(|model| !model.is_empty())
+            .ok_or_else(|| anyhow!("Codex did not report the current thread's model."))?;
+        let models = self.model_catalog(thread, true).await?;
+        let entry = models
+            .get(model)
+            .or_else(|| {
+                models
+                    .values()
+                    .find(|entry| string(entry, "id") == Some(model))
+            })
+            .ok_or_else(|| {
+                anyhow!("The current model {model} is absent from Codex's model catalog.")
+            })?;
+        let levels = effort_levels(entry, model)?;
+        let current = string(thread, "reasoningEffort");
+        let Some(level) = requested else {
+            let list = settings_list(levels.iter(), current);
+            return self.reply_thread(
+                peer,
+                thread_id,
+                format!("Reasoning effort ({model}):\n\n{list}\n\n/effort <level>"),
+            );
+        };
+        validate_effort(&levels, level)?;
         if current == Some(level) {
             return self.reply_thread(peer, thread_id, format!("Effort is already {level}."));
         }
-        if self.store.read()?.bindings.get(peer).map(String::as_str) != Some(thread_id) {
-            bail!("Selected thread changed. Run /effort again.");
-        }
-        // The RPC acknowledges enqueueing only. Subscribe first so an applied
-        // settings notification arriving before that acknowledgement is retained.
-        let mut events = self.codex.subscribe();
-        self.mutate(
-            "thread/settings/update",
-            json!({"threadId":thread_id,"effort":level}),
-        )
-        .await?;
-        timeout(SETTINGS_TIMEOUT, async {
-            loop {
-                let event = events
-                    .recv()
-                    .await
-                    .map_err(|_| UnknownOutcome("Native settings confirmation was lost.".into()))?;
-                if event.method == "bridge/disconnected" {
-                    return Err(UnknownOutcome(
-                        "Disconnected before confirming the effort change.".into(),
-                    ));
-                }
-                if event.id.is_none()
-                    && event.method == "thread/settings/updated"
-                    && string(&event.params, "threadId") == Some(thread_id)
-                    && string(&event.params["threadSettings"], "effort") == Some(level)
-                {
-                    return Ok(());
-                }
-            }
-        })
-        .await
-        .map_err(|_| UnknownOutcome("Timed out confirming the effort change.".into()))??;
+        self.update_settings(peer, thread_id, None, Some(level))
+            .await?;
         self.reply_thread(
             peer,
             thread_id,
@@ -510,11 +533,70 @@ impl Bridge {
         )
     }
 
-    async fn effort_levels(&self, model: &str) -> Result<Vec<String>> {
+    async fn update_settings(
+        &self,
+        peer: &str,
+        thread_id: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<()> {
+        let setting = if model.is_some() { "model" } else { "effort" };
+        if self.store.read()?.bindings.get(peer).map(String::as_str) != Some(thread_id) {
+            bail!("Selected thread changed. Run /{setting} again.");
+        }
+        let mut params = json!({"threadId":thread_id});
+        if let Some(name) = model {
+            params["model"] = json!(name);
+        }
+        if let Some(level) = effort {
+            params["effort"] = json!(level);
+        }
+        // Subscribe before sending so a notification arriving before the RPC reply is retained.
+        let mut events = self.codex.subscribe();
+        self.mutate("thread/settings/update", params).await?;
+        timeout(SETTINGS_TIMEOUT, async {
+            loop {
+                let event = events
+                    .recv()
+                    .await
+                    .map_err(|_| UnknownOutcome("Native settings confirmation was lost.".into()))?;
+                if event.method == "bridge/disconnected" {
+                    return Err(UnknownOutcome(format!(
+                        "Disconnected before confirming the {setting} change."
+                    )));
+                }
+                if event.id.is_none()
+                    && event.method == "thread/settings/updated"
+                    && string(&event.params, "threadId") == Some(thread_id)
+                    && model.is_none_or(|name| {
+                        string(&event.params["threadSettings"], "model") == Some(name)
+                    })
+                    && effort.is_none_or(|level| {
+                        string(&event.params["threadSettings"], "effort") == Some(level)
+                    })
+                {
+                    return Ok(());
+                }
+            }
+        })
+        .await
+        .map_err(|_| UnknownOutcome(format!("Timed out confirming the {setting} change.")))?
+        .map_err(Into::into)
+    }
+
+    async fn model_catalog(
+        &self,
+        thread: &Value,
+        include_hidden: bool,
+    ) -> Result<IndexMap<String, Value>> {
+        let mut models = IndexMap::new();
         let mut cursor = None;
         let mut seen = HashSet::new();
         loop {
-            let mut params = json!({"includeHidden":true,"limit":100});
+            let mut params = json!({"includeHidden":include_hidden,"limit":100});
+            if let Some(provider) = string(thread, "modelProvider").filter(|v| !v.is_empty()) {
+                params["modelProvider"] = json!(provider);
+            }
             if let Some(value) = &cursor {
                 params["cursor"] = json!(value);
             }
@@ -522,31 +604,21 @@ impl Bridge {
             let data = page["data"]
                 .as_array()
                 .ok_or_else(|| anyhow!("Codex returned an invalid model list."))?;
-            if let Some(entry) = data.iter().find(|entry| {
-                string(entry, "model") == Some(model) || string(entry, "id") == Some(model)
-            }) {
-                let options = entry["supportedReasoningEfforts"]
-                    .as_array()
-                    .ok_or_else(|| {
-                        anyhow!("Codex did not report supported reasoning efforts for {model}.")
-                    })?;
-                let mut levels = Vec::new();
-                for option in options {
-                    let level = string(option, "reasoningEffort")
-                        .filter(|level| !level.is_empty())
-                        .ok_or_else(|| anyhow!("Codex returned an invalid reasoning effort."))?;
-                    if !levels.iter().any(|value| value == level) {
-                        levels.push(level.to_owned());
-                    }
+            for entry in data {
+                if !include_hidden && entry["hidden"] == true {
+                    continue;
                 }
-                if levels.is_empty() {
-                    bail!("No reasoning effort levels are available for {model}.");
-                }
-                return Ok(levels);
+                let name = string(entry, "model")
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| string(entry, "id").filter(|v| !v.is_empty()))
+                    .ok_or_else(|| anyhow!("Codex returned an invalid model name."))?;
+                models
+                    .entry(name.to_owned())
+                    .or_insert_with(|| entry.clone());
             }
             cursor = next_cursor(&page);
             let Some(value) = &cursor else {
-                bail!("The current model {model} is absent from Codex's model catalog.");
+                return Ok(models);
             };
             if !seen.insert(value.clone()) {
                 bail!("Codex returned a repeated model cursor.");
@@ -1208,6 +1280,57 @@ impl Bridge {
             Ok(())
         })
     }
+}
+
+fn thread_title(row: &Value) -> String {
+    string(row, "name")
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| string(row, "preview").filter(|v| !v.trim().is_empty()))
+        .unwrap_or("(untitled)")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn settings_list<'a>(options: impl Iterator<Item = &'a String>, current: Option<&str>) -> String {
+    let mut rows = Vec::new();
+    for option in options {
+        if current == Some(option.as_str()) {
+            rows.push(format!("{option} *"));
+        } else {
+            rows.push(option.clone());
+        }
+    }
+    rows.join("\n\n")
+}
+
+fn effort_levels(entry: &Value, model: &str) -> Result<Vec<String>> {
+    let options = entry["supportedReasoningEfforts"]
+        .as_array()
+        .ok_or_else(|| anyhow!("Codex did not report supported reasoning efforts for {model}."))?;
+    let mut levels = Vec::new();
+    for option in options {
+        let level = string(option, "reasoningEffort")
+            .filter(|level| !level.is_empty())
+            .ok_or_else(|| anyhow!("Codex returned an invalid reasoning effort."))?;
+        if !levels.iter().any(|value| value == level) {
+            levels.push(level.to_owned());
+        }
+    }
+    if levels.is_empty() {
+        bail!("No reasoning effort levels are available for {model}.");
+    }
+    Ok(levels)
+}
+
+fn validate_effort(levels: &[String], level: &str) -> Result<()> {
+    if !levels.iter().any(|supported| supported == level) {
+        bail!(
+            "Unsupported effort: {level}. Supported: {}.",
+            levels.join(", ")
+        );
+    }
+    Ok(())
 }
 
 fn string<'a>(value: &'a Value, key: &str) -> Option<&'a str> {

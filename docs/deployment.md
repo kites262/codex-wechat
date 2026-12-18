@@ -6,7 +6,7 @@ Every CLI command requires an explicit `--state-dir`. Use the same path for logi
 
 ## 1. Prepare native Codex
 
-Install and sign in to the native Codex CLI. Confirm that your intended model can complete a task in Codex before linking WeChat. The App Server protocol baseline tested by this project is 0.162.1.
+Install and sign in to the native Codex CLI. Confirm that your intended model can complete a task in Codex before linking WeChat. The App Server protocol baseline tested by this project is 0.178.0.
 
 Use the existing shared service started by the CLI or desktop. Check its version:
 
@@ -24,13 +24,13 @@ The bridge connects to `${CODEX_HOME:-$HOME/.codex}/app-server-control/app-serve
 
 ## 2. Download and install
 
-The recommended packages are the [v0.2.0 Linux x86_64 binary](https://github.com/kites262/codex-wechat/releases/download/v0.2.0/codex-wechat-v0.2.0-x86_64-unknown-linux-gnu.tar.gz) and [v0.2.0 Linux aarch64 binary](https://github.com/kites262/codex-wechat/releases/download/v0.2.0/codex-wechat-v0.2.0-aarch64-unknown-linux-gnu.tar.gz), with [SHA256SUMS](https://github.com/kites262/codex-wechat/releases/download/v0.2.0/SHA256SUMS). These GNU/Linux packages support **glibc 2.39 or newer**. Each archive includes the executable, README files, license, service files and deployment guide in a single directory.
+The recommended packages are the [v0.3.0 Linux x86_64 binary](https://github.com/kites262/codex-wechat/releases/download/v0.3.0/codex-wechat-v0.3.0-x86_64-unknown-linux-gnu.tar.gz) and [v0.3.0 Linux aarch64 binary](https://github.com/kites262/codex-wechat/releases/download/v0.3.0/codex-wechat-v0.3.0-aarch64-unknown-linux-gnu.tar.gz), with [SHA256SUMS](https://github.com/kites262/codex-wechat/releases/download/v0.3.0/SHA256SUMS). These GNU/Linux packages support **glibc 2.39 or newer**. Each archive includes the executable, README files, license, service files and deployment guide in a single directory.
 
 Run these commands in Bash to select the local architecture, download and verify the package, then enter its directory:
 
 ```bash
 set -eu
-cw_version=v0.2.0
+cw_version=v0.3.0
 case "$(uname -m)" in
   x86_64) cw_target=x86_64-unknown-linux-gnu ;;
   aarch64|arm64) cw_target=aarch64-unknown-linux-gnu ;;

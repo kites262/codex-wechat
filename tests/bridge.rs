@@ -294,6 +294,177 @@ fn pending_input(f: &Fixture, id: &str, text: &str) -> InboxEntry {
     f.store.read().unwrap().inbox[id].clone()
 }
 
+fn model_response(method: &str, params: &Value) -> Result<Value> {
+    if method == "model/list" {
+        assert_eq!(params["modelProvider"], "thread-provider");
+        if params["cursor"].is_null() {
+            let mut page = effort_response(method, params)?;
+            page["nextCursor"] = json!("next");
+            return Ok(page);
+        }
+        assert_eq!(params["cursor"], "next");
+        return Ok(json!({"data":[
+            {"model":"current-model"},
+            {"model":"alternate","id":"alt-id","supportedReasoningEfforts":[{"reasoningEffort":"medium"}]},
+            {"model":"private","hidden":true}
+        ]}));
+    }
+    let mut result = effort_response(method, params)?;
+    if matches!(method, "thread/read" | "thread/resume") {
+        result["thread"]["modelProvider"] = json!("thread-provider");
+    }
+    Ok(result)
+}
+
+#[tokio::test]
+async fn model_lists_visible_names_across_pages_for_the_selected_provider() {
+    let mut f = Fixture::new();
+    f.bind("A");
+    f.codex.set(model_response);
+    f.input("/model").await;
+    assert_eq!(
+        f.output(),
+        vec!["Models:\n\ncurrent-model *\n\nalternate\n\n/model <model> [effort]"]
+    );
+    assert_eq!(f.calls("model/list").len(), 2);
+    assert_eq!(f.calls("model/list")[0]["includeHidden"], false);
+    assert!(f.calls("thread/resume").is_empty());
+    assert_eq!(
+        f.store.read().unwrap().outbox[0].thread_id.as_deref(),
+        Some("A")
+    );
+    f.input("/effort").await;
+    assert!(f.output()[1].contains("low *"));
+    assert!(f.calls("thread/settings/update").is_empty());
+}
+
+#[tokio::test]
+async fn model_validates_selection_arity_name_and_target_effort_and_skips_noops() {
+    let mut f = Fixture::new();
+    f.input("/model").await;
+    f.input("/model alternate medium extra").await;
+    assert!(f.output()[0].contains("Use /new"));
+    assert!(f.output()[1].contains("Usage: /model"));
+    assert!(f.codex.calls.lock().unwrap().is_empty());
+    f.bind("A");
+    f.codex.set(model_response);
+    for command in [
+        "/model Alternate",
+        "/model private",
+        "/model alternate high",
+        "/model current-model",
+        "/model current-model low",
+    ] {
+        f.input(command).await;
+    }
+    assert!(
+        f.output()[2..4]
+            .iter()
+            .all(|s| s.contains("Unsupported model"))
+    );
+    assert!(f.output()[4].contains("Supported: medium."));
+    assert!(
+        f.output()[5..]
+            .iter()
+            .all(|s| s.starts_with("Model is already"))
+    );
+    assert!(f.calls("thread/settings/update").is_empty());
+    assert!(f.calls("turn/start").is_empty());
+}
+
+#[tokio::test]
+async fn model_sends_only_requested_overrides_and_accepts_early_confirmation() {
+    for (command, expected) in [
+        (
+            "/model alternate",
+            json!({"threadId":"A","model":"alternate"}),
+        ),
+        (
+            "/model current-model high",
+            json!({"threadId":"A","model":"current-model","effort":"high"}),
+        ),
+    ] {
+        let mut f = Fixture::new();
+        f.bind("A");
+        let events = f.codex.events.clone();
+        f.codex.set(move |method, params| {
+            if method == "thread/settings/update" {
+                let mut event = settings_event("A", "high");
+                event.params["threadSettings"]["model"] = params["model"].clone();
+                events.send(event).unwrap();
+            }
+            model_response(method, params)
+        });
+        f.input(command).await;
+        assert_eq!(f.calls("thread/settings/update"), vec![expected]);
+        assert!(f.output()[0].starts_with("Model set to"));
+        assert!(f.calls("turn/start").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn model_and_effort_must_match_in_one_native_confirmation() {
+    let f = Fixture::new();
+    f.bind("A");
+    f.codex.set(model_response);
+    let request = f
+        .bridge
+        .handle(pending_input(&f, "set", "/model alternate medium"));
+    tokio::pin!(request);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut request)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        f.calls("thread/settings/update"),
+        vec![json!({"threadId":"A","model":"alternate","effort":"medium"})]
+    );
+    let send = |thread, model: &str, effort| {
+        let mut event = settings_event(thread, effort);
+        event.params["threadSettings"]["model"] = json!(model);
+        f.codex.events.send(event).unwrap();
+    };
+    send("B", "alternate", "medium");
+    send("A", "current-model", "medium");
+    send("A", "alternate", "low");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut request)
+            .await
+            .is_err()
+    );
+    send("A", "alternate", "medium");
+    tokio::time::timeout(Duration::from_secs(1), &mut request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        f.output(),
+        vec!["Model set to alternate (effort: medium) for subsequent turns."]
+    );
+}
+
+#[tokio::test]
+async fn uncertain_model_update_is_scoped_and_never_replayed() {
+    let f = Fixture::new();
+    f.bind("A");
+    f.codex.set(|method, params| {
+        if method == "thread/settings/update" {
+            return Err(anyhow!("connection lost"));
+        }
+        model_response(method, params)
+    });
+    let entry = pending_input(&f, "set", "/model alternate");
+    f.bridge.handle(entry.clone()).await.unwrap();
+    f.bridge.recover().unwrap();
+    f.bridge.handle(entry).await.unwrap();
+    let state = f.store.read().unwrap();
+    assert_eq!(state.inbox["set"].status, "unknown");
+    assert_eq!(state.outbox[0].thread_id.as_deref(), Some("A"));
+    assert!(f.output()[0].contains("Use /model to check"));
+    assert_eq!(f.calls("thread/settings/update").len(), 1);
+}
+
 #[tokio::test]
 async fn effort_lists_current_models_paginated_native_levels_with_current_marker() {
     let mut f = Fixture::new();
@@ -323,9 +494,7 @@ async fn effort_lists_current_models_paginated_native_levels_with_current_marker
     f.input("/effort").await;
     assert_eq!(
         f.output(),
-        vec![
-            "Reasoning effort (current-model):\n\nlow *\n\nhigh\n\nultra\n\n* current\n\n/effort <level>"
-        ]
+        vec!["Reasoning effort (current-model):\n\nlow *\n\nhigh\n\nultra\n\n/effort <level>"]
     );
     assert_eq!(f.calls("model/list").len(), 2);
     assert!(f.calls("thread/resume").is_empty());
@@ -665,8 +834,9 @@ async fn list_and_numeric_selection_have_separate_required_arguments_and_preserv
             "/new",
             "/list",
             "/1 … /9",
+            "/model [model] [effort]",
             "/effort [level]",
-            "/status",
+            "/ or /status",
             "/stop [threadId]",
             "/approve <code>",
             "/reject <code>",
@@ -1003,7 +1173,7 @@ async fn buffered_progress_stays_muted_after_switching_back() {
             f.input("/status").await;
             let output = f.output();
             assert_eq!(output.len(), 1);
-            assert!(output[0].starts_with("Current thread: A\n"));
+            assert!(output[0].starts_with("Thread: (untitled)\n"));
             assert!(!output[0].contains("hidden progress"));
         } else {
             f.item("final", "welcome back", Some("final_answer")).await;
@@ -1133,6 +1303,69 @@ async fn initial_progress_is_immediate_and_final_coalesces_completion_notice() {
     );
 }
 #[tokio::test]
+async fn slash_and_status_read_only_the_selected_native_thread_without_ids() {
+    let mut f = Fixture::new();
+    f.input("/").await;
+    assert_eq!(f.output(), vec!["No thread selected. Use /new or /list."]);
+    assert!(f.calls("thread/read").is_empty());
+    f.clear();
+    f.bind("secret-thread-id");
+    f.codex.set(|method, params| {
+        assert_eq!(method, "thread/read");
+        assert_eq!(
+            params,
+            &json!({"threadId":"secret-thread-id","includeTurns":false})
+        );
+        Ok(json!({"thread":{"id":params["threadId"],"cwd":"/project",
+            "name":" Native\n title ", "preview":"old preview","model":"test-model",
+            "reasoningEffort":"high","status":{"type":"active","activeFlags":[]}}}))
+    });
+    for command in [" / ", "/status"] {
+        f.input(command).await;
+    }
+    assert_eq!(
+        f.output(),
+        vec!["Thread: Native title\n\nModel: test-model\n\nEffort: high\n\nStatus: Running"; 2]
+    );
+}
+
+#[tokio::test]
+async fn status_uses_preview_and_keeps_only_selected_interaction_codes() {
+    let mut f = Fixture::new();
+    f.bind("secret-thread-id");
+    f.codex.set(|method, params| {
+        let mut result = effort_response(method, params)?;
+        result["thread"]["name"] = json!(" ");
+        result["thread"]["preview"] = json!("Fallback\n title");
+        Ok(result)
+    });
+    let code = f
+        .request(
+            1,
+            "item/fileChange/requestApproval",
+            json!({"threadId":"secret-thread-id"}),
+        )
+        .await;
+    f.clear();
+    f.input("/").await;
+    assert_eq!(
+        f.output(),
+        vec![format!(
+            "Thread: Fallback title\n\nModel: current-model\n\nEffort: low\n\nStatus: Idle\n\nPending interactions: {code}"
+        )]
+    );
+    f.clear();
+    f.bind("other-thread");
+    f.codex
+        .set(|_, _| Err(anyhow!("read failed for other-thread")));
+    f.input("/status").await;
+    assert_eq!(
+        f.output(),
+        vec!["Thread: Unknown\n\nModel: Unknown\n\nEffort: Unknown\n\nStatus: Unknown"]
+    );
+}
+
+#[tokio::test]
 async fn status_flushes_omitted_progress_tail_once() {
     let mut f = Fixture::new();
     f.bind("A");
@@ -1145,7 +1378,7 @@ async fn status_flushes_omitted_progress_tail_once() {
         )
         .await;
     }
-    f.input("/status").await;
+    f.input("/").await;
     assert_eq!(f.output().len(), 7);
     assert_eq!(f.output()[0], "progress body 0");
     assert_eq!(f.output()[4], "progress body 4");
@@ -1154,12 +1387,12 @@ async fn status_flushes_omitted_progress_tail_once() {
     assert!(first.starts_with("[omitted 7 messages]\n\nprogress body 7\n\n"));
     assert!(first.contains("progress body 11"));
     assert!(!first.contains("progress body 6\n\n"));
-    assert!(first.contains("Current thread: A"));
+    assert!(first.contains("Thread: (untitled)"));
     f.clear();
     f.input("/status").await;
     assert_eq!(f.output().len(), 1);
-    assert!(!f.output()[0].contains("Recent progress:"));
-    assert!(f.output()[0].contains("Current thread: A"));
+    assert!(!f.output()[0].contains("progress body"));
+    assert!(f.output()[0].contains("Thread: (untitled)"));
 }
 #[tokio::test]
 async fn final_flushes_omitted_tail_and_coalesces_completion_notice() {
